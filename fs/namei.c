@@ -20,6 +20,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/fs.h>
+#include <linux/magic.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
 #include <linux/fsnotify.h>
@@ -3337,7 +3338,6 @@ static int may_o_create(const struct path *dir, struct dentry *dentry, umode_t m
  *
  * Returns an error code otherwise.
  */
-#ifndef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 static int atomic_open(struct nameidata *nd, struct dentry *dentry,
 			struct path *path, struct file *file,
 			const struct open_flags *op,
@@ -3394,7 +3394,7 @@ static int atomic_open(struct nameidata *nd, struct dentry *dentry,
 	dput(dentry);
 	return error;
 }
-#endif /* !CONFIG_KSU_SUSFS_OPEN_REDIRECT */
+
 
 /*
  * Look up and maybe create and open the last component.
@@ -3513,19 +3513,18 @@ static int lookup_open(struct nameidata *nd, struct path *path,
 	if (dir_inode->i_op->atomic_open) {
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 		/*
-		 * Linux 4.19 may open the file directly from atomic_open().
-		 * SUSFS v2 OPEN_REDIRECT must inspect the resolved inode and
-		 * redirect before the original file is opened, so use the
-		 * ordinary lookup/create path while OPEN_REDIRECT is enabled.
+		 * OPEN_REDIRECT registration rejects FUSE inodes.
+		 * Preserve native atomic file creation and opening
+		 * for FUSE instead of forcing separate operations.
 		 */
-		goto no_open;
-#else
-		error = atomic_open(nd, dentry, path, file, op, open_flag,
-				    mode);
+		if (dir_inode->i_sb->s_magic != FUSE_SUPER_MAGIC)
+			goto no_open;
+#endif
+		error = atomic_open(nd, dentry, path, file, op,
+				    open_flag, mode);
 		if (unlikely(error == -ENOENT) && create_error)
 			error = create_error;
 		return error;
-#endif
 	}
 
 no_open:
