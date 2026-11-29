@@ -48,6 +48,7 @@ struct memlat_node {
 	unsigned long invalid_vote;
 	bool invalid_pending;
 	bool mon_started;
+	bool restoring_vote;
 	bool already_zero;
 	struct list_head list;
 	void *orig_data;
@@ -70,7 +71,7 @@ static unsigned long core_to_dev_freq(struct memlat_node *node,
 	struct core_dev_map *map = hw->freq_map;
 	unsigned long freq = 0;
 
-	if (!map)
+	if (!map || !map->core_mhz)
 		goto out;
 
 	while (map->core_mhz && map->core_mhz < coref)
@@ -90,8 +91,11 @@ static struct memlat_node *find_memlat_node(struct devfreq *df)
 
 	mutex_lock(&list_lock);
 	list_for_each_entry(node, &memlat_list, list)
-		if (node->hw->dev == df->dev.parent ||
-		    node->hw->of_node == df->dev.parent->of_node) {
+		if (node->gov == df->governor &&
+		    ((node->hw->dev &&
+		      node->hw->dev == df->dev.parent) ||
+		     (node->hw->of_node &&
+		      node->hw->of_node == df->dev.parent->of_node))) {
 			found = node;
 			break;
 		}
@@ -120,6 +124,7 @@ static int start_monitor(struct devfreq *df)
 
 	old_stop_polling = df->stop_polling;
 	node->mon_started = false;
+	node->restoring_vote = false;
 	node->resume_freq = 0;
 	node->prev_req_freq = 0;
 	node->already_zero = false;
@@ -166,6 +171,7 @@ static void stop_monitor(struct devfreq *df)
 	mutex_lock(&df->lock);
 
 	node->mon_started = false;
+	node->restoring_vote = false;
 	node->resume_freq = 0;
 	node->prev_req_freq = 0;
 	node->already_zero = false;
@@ -228,6 +234,7 @@ static int gov_suspend(struct devfreq *df)
 	if (hw->should_ignore_df_monitor)
 		df->stop_polling = true;
 	node->mon_started = false;
+	node->restoring_vote = false;
 	node->resume_freq = 0;
 	memlat_reset_invalid(node);
 
@@ -256,7 +263,9 @@ static int gov_resume(struct devfreq *df)
 
 	mutex_lock(&df->lock);
 
+	node->restoring_vote = true;
 	ret = update_devfreq(df);
+	node->restoring_vote = false;
 	if (!ret) {
 		node->resume_freq = 0;
 		memlat_reset_invalid(node);
@@ -298,15 +307,9 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	unsigned int dyn_persist_pct = node->min_freq_persist_pct;
 	bool pressure_seen = false;
 
-	/*
-	 * node->resume_freq is set to 0 at the end of resume (after the update)
-	 * and is set to df->prev_freq at the end of suspend (after the update).
-	 * This function will be called as part of the update_devfreq call in
-	 * both scenarios. As a result, this block will cause a 0 vote during
-	 * suspend and a vote for df->prev_freq during resume.
-	 */
+	/* Restore the saved vote only during explicit resume. */
 	if (!node->mon_started) {
-		*freq = node->resume_freq;
+		*freq = node->restoring_vote ? node->resume_freq : 0;
 		return 0;
 	}
 
@@ -579,6 +582,9 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 
 	if (!of_find_property(of_node, prop_name, &len))
 		return NULL;
+	if (len <= 0 || len % sizeof(data))
+		return NULL;
+
 	len /= sizeof(data);
 
 	if (len % NUM_COLS || len == 0)
@@ -597,6 +603,13 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 			return NULL;
 		tbl[i].core_mhz = data / 1000;
 
+		if (!tbl[i].core_mhz ||
+		    (i && tbl[i].core_mhz <= tbl[i - 1].core_mhz)) {
+			dev_err(dev, "Invalid CPU frequency map entry %d\n",
+				i);
+			return NULL;
+		}
+
 		ret = of_property_read_u32_index(of_node, prop_name, j + 1,
 				&data);
 		if (ret)
@@ -611,7 +624,8 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 }
 
 static struct memlat_node *register_common(struct device *dev,
-					   struct memlat_hwmon *hw)
+					   struct memlat_hwmon *hw,
+					   struct devfreq_governor *gov)
 {
 	struct memlat_node *node;
 	struct device_node *of_child;
@@ -635,6 +649,7 @@ static struct memlat_node *register_common(struct device *dev,
 	node->min_freq_persist_pct = 92;
 	node->perf_increase_pct = 50;
 	node->hw = hw;
+	node->gov = gov;
 
 	if (hw->get_child_of_node) {
 		of_child = hw->get_child_of_node(dev);
@@ -668,14 +683,13 @@ int register_compute(struct device *dev, struct memlat_hwmon *hw)
 	struct memlat_node *node;
 	int ret = 0;
 
-	node = register_common(dev, hw);
+	node = register_common(dev, hw, &devfreq_gov_compute);
 	if (IS_ERR(node)) {
 		ret = PTR_ERR(node);
 		goto out;
 	}
 
 	mutex_lock(&state_lock);
-	node->gov = &devfreq_gov_compute;
 	if (!compute_use_cnt)
 		ret = devfreq_add_governor(&devfreq_gov_compute);
 	if (!ret)
@@ -698,14 +712,13 @@ int register_memlat(struct device *dev, struct memlat_hwmon *hw)
 	struct memlat_node *node;
 	int ret = 0;
 
-	node = register_common(dev, hw);
+	node = register_common(dev, hw, &devfreq_gov_memlat);
 	if (IS_ERR(node)) {
 		ret = PTR_ERR(node);
 		goto out;
 	}
 
 	mutex_lock(&state_lock);
-	node->gov = &devfreq_gov_memlat;
 	if (!memlat_use_cnt)
 		ret = devfreq_add_governor(&devfreq_gov_memlat);
 	if (!ret)

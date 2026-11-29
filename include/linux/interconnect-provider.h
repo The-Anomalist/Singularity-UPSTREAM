@@ -23,9 +23,11 @@ struct icc_provider {
                               const struct of_phandle_args *spec);
     int (*set)(struct icc_path *path, u32 avg_bw, u32 peak_bw);
     void (*release)(struct icc_path *path);
+    void (*disconnect)(struct icc_path *path);
 };
 
 struct icc_path {
+	struct list_head lifetime_node;
         struct icc_provider *provider;
         u32 id;
         u32 tag;

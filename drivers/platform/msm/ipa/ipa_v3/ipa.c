@@ -11,6 +11,7 @@
 #include <linux/genalloc.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -4930,10 +4931,8 @@ static int ipa3_update_msm_bus_vote(unsigned int idx);
 static int ipa3_vote_icc_path(unsigned int idx)
 {
 	struct msm_bus_paths *usecase;
+	u32 ab, ib;
 	int i, ret;
-
-	if (!ipa3_ctx->ctrl->use_icc)
-		return -ENODEV;
 
 	if (!ipa3_ctx->ctrl->msm_bus_data_ptr ||
 	    idx >= ipa3_ctx->ctrl->msm_bus_data_ptr->num_usecases)
@@ -4942,36 +4941,33 @@ static int ipa3_vote_icc_path(unsigned int idx)
 	usecase = &ipa3_ctx->ctrl->msm_bus_data_ptr->usecase[idx];
 
 	/*
-	 * Kona exposes four ICC bandwidth endpoints while Qualcomm's legacy
-	 * IPA table contains five vectors. The fifth vector is IPA_CORE/IP0,
-	 * not a normal fabric ICC endpoint.
+	 * msm_bus owns the physical IPA bandwidth transaction, including
+	 * the fifth IPA_CORE vector. ICC is logical accounting only.
 	 */
-	if (ipa3_ctx->ctrl->num_icc_paths != 4 ||
-	    usecase->num_paths < ipa3_ctx->ctrl->num_icc_paths)
-		return -EINVAL;
+	ret = ipa3_update_msm_bus_vote(idx);
+	if (ret)
+		return ret;
+
+	if (!ipa3_ctx->ctrl->use_icc ||
+	    ipa3_ctx->ctrl->num_icc_paths != 4 ||
+	    usecase->num_paths < 4)
+		return 0;
 
 	for (i = 0; i < ipa3_ctx->ctrl->num_icc_paths; i++) {
-		ret = icc_set_bw(ipa3_ctx->ctrl->icc_paths[i],
-				 min_t(u64, usecase->vectors[i].ab, U32_MAX),
-				 min_t(u64, usecase->vectors[i].ib, U32_MAX));
-		if (ret) {
-			IPAERR("ICC vote failed: path=%d ab=%llu ib=%llu ret=%d\n",
-			       i,
-			       usecase->vectors[i].ab,
-			       usecase->vectors[i].ib,
-			       ret);
-			return ret;
-		}
+		/* Legacy vectors are B/s; ICC requests are decimal kB/s. */
+		ab = min_t(u64, div_u64(usecase->vectors[i].ab, 1000),
+			   U32_MAX);
+		ib = min_t(u64, div_u64(usecase->vectors[i].ib, 1000),
+			   U32_MAX);
+
+		ret = icc_set_bw(ipa3_ctx->ctrl->icc_paths[i], ab, ib);
+		if (ret)
+			IPAERR("Logical ICC vote failed: path=%d ab=%u ib=%u ret=%d\n",
+			       i, ab, ib, ret);
 	}
 
-	/*
-	 * ICC is IPA's authoritative consumer-facing API.
-	 *
-	 * msm_bus remains only as the compatibility physical backend until
-	 * shared SH0/MC0/ACV ownership is transferred globally. The wrapper
-	 * also feeds the successfully applied row into the Kona IPA BCM model.
-	 */
-	return ipa3_update_msm_bus_vote(idx);
+	/* Logical accounting failure must not invalidate physical success. */
+	return 0;
 }
 
 static unsigned int ipa3_get_bus_vote(void)

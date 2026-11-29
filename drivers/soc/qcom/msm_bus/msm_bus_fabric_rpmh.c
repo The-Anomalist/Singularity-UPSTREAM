@@ -42,7 +42,6 @@ static int msm_bus_dev_init_qos(struct device *dev, void *data);
 static int msm_bus_dev_sbm_config(struct device *dev, bool enable);
 
 static struct list_head bcm_query_list_inorder[VCD_MAX_CNT];
-static struct msm_bus_node_device_type *cur_rsc;
 static bool init_time = true;
 
 struct msm_bus_rsc_client {
@@ -288,7 +287,9 @@ static int tcs_cmd_gen(struct msm_bus_node_device_type *cur_bcm,
 	return ret;
 }
 
-static int tcs_cmd_list_gen(int *n_active,
+static int tcs_cmd_list_gen(
+		struct msm_bus_node_device_type *cur_rsc,
+		int *n_active,
 				int *n_wake,
 				int *n_sleep,
 				struct tcs_cmd *cmdlist_active,
@@ -324,10 +325,12 @@ static int tcs_cmd_list_gen(int *n_active,
 						BCM_TCS_CMD_COMMIT_MASK;
 					cmdlist_active[last_tcs].wait
 								= true;
+					idx++;
 				}
 				continue;
 			}
 			n_active[idx]++;
+			cmdlist_active[k].wait = false;
 			commit = false;
 			if (list_is_last(&cur_bcm->link,
 						&cur_bcm_clist[i])) {
@@ -385,10 +388,8 @@ static int tcs_cmd_list_gen(int *n_active,
 				idx++;
 			}
 
-			if (cur_rsc->node_info->id == MSM_BUS_RSC_DISP) {
-				cmdlist_wake[last_tcs].wait = false;
-				cmdlist_sleep[last_tcs].wait = false;
-			}
+			cmdlist_wake[k].wait = false;
+			cmdlist_sleep[k].wait = false;
 
 			tcs_cmd_gen(cur_bcm, &cmdlist_wake[k],
 				cur_bcm->node_vec[ACTIVE_CTX].vec_a,
@@ -440,12 +441,78 @@ exit_tcs_cmd_list_gen:
 	return ret;
 }
 
+/*
+ * Validate BCM metadata and RSC ownership before inserting
+ * any entries into the physical transaction lists.
+ */
+static int validate_bcm_registration(
+		struct msm_bus_node_device_type *node,
+		struct msm_bus_node_device_type **owners,
+		unsigned int *num_owners)
+{
+	struct msm_bus_node_device_type *bcm;
+	struct msm_bus_node_device_type *rsc;
+	int i;
+
+	if (!node || !node->node_info)
+		return -EINVAL;
+
+	if (!node->node_info->num_bcm_devs)
+		return 0;
+
+	if (!node->node_info->bcm_devs)
+		return -EINVAL;
+
+	for (i = 0; i < node->node_info->num_bcm_devs; i++) {
+		if (IS_ERR_OR_NULL(node->node_info->bcm_devs[i]))
+			return -ENODEV;
+
+		bcm = to_msm_bus_node(node->node_info->bcm_devs[i]);
+
+		if (!bcm || !bcm->bcmdev || !bcm->node_info)
+			return -ENODEV;
+
+		if ((unsigned int)bcm->bcmdev->clk_domain >= VCD_MAX_CNT)
+			return -EINVAL;
+
+		if (!bcm->node_info->num_rsc_devs ||
+		    !bcm->node_info->rsc_devs ||
+		    IS_ERR_OR_NULL(bcm->node_info->rsc_devs[0]))
+			return -ENODEV;
+
+		rsc = to_msm_bus_node(bcm->node_info->rsc_devs[0]);
+
+		if (!rsc || !rsc->rscdev || !rsc->node_info ||
+		    IS_ERR_OR_NULL(rsc->rscdev->mbox))
+			return -ENODEV;
+
+		{
+			unsigned int j;
+
+			for (j = 0; j < *num_owners; j++)
+				if (owners[j] == rsc)
+					break;
+
+			if (j == *num_owners) {
+				if (j >= MSM_BUS_RSC_COUNT)
+					return -E2BIG;
+
+				owners[j] = rsc;
+				(*num_owners)++;
+			}
+		}
+	}
+
+	return 0;
+}
+
 static int bcm_clist_add(struct msm_bus_node_device_type *cur_dev)
 {
 	int ret = 0;
 	int cur_vcd = 0;
 	int i = 0;
 	struct msm_bus_node_device_type *cur_bcm = NULL;
+	struct msm_bus_node_device_type *cur_rsc;
 
 	if (!cur_dev->node_info->num_bcm_devs)
 		goto exit_bcm_clist_add;
@@ -457,9 +524,8 @@ static int bcm_clist_add(struct msm_bus_node_device_type *cur_dev)
 		if (!cur_bcm->node_info->num_rsc_devs)
 			goto exit_bcm_clist_add;
 
-		if (!cur_rsc)
-			cur_rsc = to_msm_bus_node(
-					cur_bcm->node_info->rsc_devs[0]);
+		cur_rsc = to_msm_bus_node(
+				cur_bcm->node_info->rsc_devs[0]);
 
 		if (!cur_bcm->dirty) {
 			list_add_tail(&cur_bcm->link,
@@ -521,12 +587,26 @@ static int bcm_clist_clean(struct msm_bus_node_device_type *cur_dev)
 	int ret = 0;
 	int i = 0;
 	struct msm_bus_node_device_type *cur_bcm = NULL;
+	struct msm_bus_node_device_type *rsc;
 
 	if (!cur_dev->node_info->num_bcm_devs)
 		goto exit_bcm_clist_clean;
 
 	for (i = 0; i < cur_dev->node_info->num_bcm_devs; i++) {
 		cur_bcm = to_msm_bus_node(cur_dev->node_info->bcm_devs[i]);
+
+		if (!cur_bcm->node_info->num_rsc_devs ||
+		    !cur_bcm->node_info->rsc_devs ||
+		    IS_ERR_OR_NULL(cur_bcm->node_info->rsc_devs[0]))
+			continue;
+
+		rsc = to_msm_bus_node(
+				cur_bcm->node_info->rsc_devs[0]);
+
+		if (!rsc || !rsc->node_info ||
+		    rsc->node_info->id == MSM_BUS_RSC_DISP)
+			continue;
+
 
 		if (cur_bcm->node_vec[DUAL_CTX].vec_a == 0 &&
 			cur_bcm->node_vec[ACTIVE_CTX].vec_a == 0 &&
@@ -563,40 +643,86 @@ exit_bcm_clist_add:
 	return ret;
 }
 
-int msm_bus_commit_data(struct list_head *clist)
+/*
+ * Validate command capacity before touching the reusable TCS buffers.
+ * A voltage-domain group must fit in a single RPMh payload.
+ */
+static int validate_tcs_capacity(
+		struct msm_bus_rsc_device_type *rscdev,
+		bool display)
+{
+	struct msm_bus_node_device_type *bcm;
+	unsigned int total_active = 0;
+	unsigned int total_ws = 0;
+	unsigned int active, ws;
+	int i;
+
+	if (!rscdev || rscdev->num_bcm_devs <= 0 ||
+	    !rscdev->cmdlist_active ||
+	    !rscdev->cmdlist_wake ||
+	    !rscdev->cmdlist_sleep)
+		return -EINVAL;
+
+	for (i = 0; i < VCD_MAX_CNT; i++) {
+		active = 0;
+		ws = 0;
+
+		list_for_each_entry(bcm, &rscdev->bcm_clist[i], link) {
+			if (display ||
+			    bcm->node_vec[DUAL_CTX].vec_a !=
+			    bcm->node_vec[ACTIVE_CTX].vec_a ||
+			    bcm->node_vec[DUAL_CTX].vec_b !=
+			    bcm->node_vec[ACTIVE_CTX].vec_b) {
+				ws++;
+				total_ws++;
+			}
+
+			if (!bcm->updated &&
+			    !(init_time &&
+			      !bcm->node_vec[DUAL_CTX].vec_a &&
+			      !bcm->node_vec[ACTIVE_CTX].vec_a &&
+			      !bcm->node_vec[DUAL_CTX].vec_b &&
+			      !bcm->node_vec[ACTIVE_CTX].vec_b)) {
+				active++;
+				total_active++;
+			}
+
+			if (active > MAX_RPMH_PAYLOAD ||
+			    ws > MAX_RPMH_PAYLOAD ||
+			    total_active > rscdev->num_bcm_devs ||
+			    total_ws > rscdev->num_bcm_devs)
+				return -E2BIG;
+		}
+	}
+
+	return 0;
+}
+
+static int msm_bus_commit_rsc(
+		struct msm_bus_node_device_type *cur_rsc)
 {
 	int ret = 0;
+	int first_err = 0;
 	int bcm_cnt;
-	struct msm_bus_node_device_type *node = NULL;
-	struct msm_bus_node_device_type *node_tmp = NULL;
 	struct msm_bus_node_device_type *cur_bcm = NULL;
 	struct tcs_cmd *cmdlist_active = NULL;
 	struct tcs_cmd *cmdlist_wake = NULL;
 	struct tcs_cmd *cmdlist_sleep = NULL;
 	struct device *cur_mbox = NULL;
 	struct list_head *cur_bcm_clist = NULL;
-	int n_active[VCD_MAX_CNT];
-	int n_wake[VCD_MAX_CNT];
-	int n_sleep[VCD_MAX_CNT];
+	int n_active[VCD_MAX_CNT + 2] = { 0 };
+	int n_wake[VCD_MAX_CNT + 2] = { 0 };
+	int n_sleep[VCD_MAX_CNT + 2] = { 0 };
 	int cnt_vcd = 0;
 	int cnt_active = 0;
 	int cnt_wake = 0;
 	int cnt_sleep = 0;
 	int i = 0;
 
-	if (!clist)
-		return ret;
 
-	list_for_each_entry_safe(node, node_tmp, clist, link) {
-		bcm_clist_add(node);
-		if (!init_time)
-			msm_bus_dev_sbm_config(&node->dev, false);
-	}
-
-	if (!cur_rsc) {
-		MSM_BUS_ERR("%s: Error for cur_rsc is NULL.\n", __func__);
-		return ret;
-	}
+	if (!cur_rsc || !cur_rsc->rscdev ||
+	    IS_ERR_OR_NULL(cur_rsc->rscdev->mbox))
+		return -ENODEV;
 
 	cur_mbox = cur_rsc->rscdev->mbox;
 	cur_bcm_clist = cur_rsc->rscdev->bcm_clist;
@@ -632,9 +758,18 @@ int msm_bus_commit_data(struct list_head *clist)
 	}
 
 	if (!cnt_active)
-		goto exit_msm_bus_commit_data;
+		goto exit_rsc;
 
-	bcm_cnt = tcs_cmd_list_gen(n_active, n_wake, n_sleep, cmdlist_active,
+	ret = validate_tcs_capacity(cur_rsc->rscdev,
+			cur_rsc->node_info->id == MSM_BUS_RSC_DISP);
+	if (ret) {
+		MSM_BUS_ERR("%s: Invalid TCS capacity: %d\n",
+				__func__, ret);
+		first_err = ret;
+		goto exit_rsc;
+	}
+
+	bcm_cnt = tcs_cmd_list_gen(cur_rsc, n_active, n_wake, n_sleep, cmdlist_active,
 				cmdlist_wake, cmdlist_sleep, cur_bcm_clist);
 
 	tcs_cmd_n_shrink(n_active);
@@ -642,13 +777,17 @@ int msm_bus_commit_data(struct list_head *clist)
 	tcs_cmd_n_shrink(n_sleep);
 
 	ret = rpmh_invalidate(cur_mbox);
-	if (ret)
+	if (ret) {
+		first_err = ret;
 		MSM_BUS_ERR("%s: Error invalidating mbox: %d\n",
-						__func__, ret);
+			    __func__, ret);
+	}
 
 	if (cur_rsc->node_info->id == MSM_BUS_RSC_DISP) {
 		ret = rpmh_write_batch(cur_mbox, cur_rsc->rscdev->req_state,
 						cmdlist_active, n_active);
+		if (ret && ret != -EBUSY && !first_err)
+			first_err = ret;
 		/*
 		 * Ignore -EBUSY from rpmh_write if it's an AMC
 		 * request to Display RSC which are invalid when
@@ -661,6 +800,8 @@ int msm_bus_commit_data(struct list_head *clist)
 	} else {
 		ret = rpmh_write_batch(cur_mbox, cur_rsc->rscdev->req_state,
 						cmdlist_active, n_active);
+		if (ret && !first_err)
+			first_err = ret;
 		if (ret)
 			MSM_BUS_ERR("%s: error sending active/awake sets: %d\n",
 						__func__, ret);
@@ -668,6 +809,8 @@ int msm_bus_commit_data(struct list_head *clist)
 	if (cnt_wake || (cur_rsc->node_info->id == MSM_BUS_RSC_DISP)) {
 		ret = rpmh_write_batch(cur_mbox, RPMH_WAKE_ONLY_STATE,
 							cmdlist_wake, n_wake);
+		if (ret && !first_err)
+			first_err = ret;
 		if (ret)
 			MSM_BUS_ERR("%s: error sending wake sets: %d\n",
 							__func__, ret);
@@ -675,26 +818,87 @@ int msm_bus_commit_data(struct list_head *clist)
 	if (cnt_sleep || (cur_rsc->node_info->id == MSM_BUS_RSC_DISP)) {
 		ret = rpmh_write_batch(cur_mbox, RPMH_SLEEP_STATE,
 							cmdlist_sleep, n_sleep);
+		if (ret && !first_err)
+			first_err = ret;
 		if (ret)
 			MSM_BUS_ERR("%s: error sending sleep sets: %d\n",
 							__func__, ret);
 	}
 
-	list_for_each_entry_safe(node, node_tmp, clist, link) {
+exit_rsc:
+	if (first_err && cur_bcm_clist) {
+		for (i = 0; i < VCD_MAX_CNT; i++) {
+			list_for_each_entry(cur_bcm,
+					&cur_bcm_clist[i], link)
+				cur_bcm->updated = false;
+		}
+	}
+
+	return first_err;
+}
+
+int msm_bus_commit_data(struct list_head *clist)
+{
+	struct msm_bus_node_device_type *owners[MSM_BUS_RSC_COUNT];
+	struct msm_bus_node_device_type *node, *node_tmp;
+	unsigned int num_owners = 0;
+	unsigned int i;
+	int ret, first_err = 0;
+
+	if (!clist)
+		return -EINVAL;
+
+	if (list_empty(clist))
+		return 0;
+
+	list_for_each_entry(node, clist, link) {
+		ret = validate_bcm_registration(node, owners,
+						&num_owners);
+		if (ret) {
+			MSM_BUS_ERR("%s: Invalid BCM registration: %d\n",
+				    __func__, ret);
+			return ret;
+		}
+	}
+
+	list_for_each_entry(node, clist, link) {
+		ret = bcm_clist_add(node);
+		if (ret)
+			return ret;
+	}
+
+	list_for_each_entry(node, clist, link) {
+		if (!init_time)
+			msm_bus_dev_sbm_config(&node->dev, false);
+	}
+
+	for (i = 0; i < num_owners; i++) {
+		ret = msm_bus_commit_rsc(owners[i]);
+		if (ret && !first_err)
+			first_err = ret;
+	}
+
+	list_for_each_entry(node, clist, link) {
 		if (unlikely(node->node_info->defer_qos))
 			msm_bus_dev_init_qos(&node->dev, NULL);
+
 		msm_bus_dev_sbm_config(&node->dev, true);
 	}
 
-exit_msm_bus_commit_data:
+	/*
+	 * Retain pending nodes after physical failure.
+	 * The next transaction can retry the desired votes.
+	 */
+	if (first_err)
+		return first_err;
+
 	list_for_each_entry_safe(node, node_tmp, clist, link) {
-		if (cur_rsc->node_info->id != MSM_BUS_RSC_DISP)
-			bcm_clist_clean(node);
+		bcm_clist_clean(node);
 		node->dirty = false;
 		list_del_init(&node->link);
 	}
-	cur_rsc = NULL;
-	return ret;
+
+	return 0;
 }
 
 int msm_bus_query_gen(struct list_head *query_list,

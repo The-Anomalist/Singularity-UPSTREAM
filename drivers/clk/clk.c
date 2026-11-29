@@ -5069,7 +5069,13 @@ int clk_notifier_register(struct clk *clk, struct notifier_block *nb)
 found:
 	ret = srcu_notifier_chain_register(&cn->notifier_head, nb);
 
-	clk->core->notifier_count++;
+	if (!ret) {
+		clk->core->notifier_count++;
+	} else if (!cn->notifier_head.head) {
+		srcu_cleanup_notifier_head(&cn->notifier_head);
+		list_del(&cn->node);
+		kfree(cn);
+	}
 
 out:
 	clk_prepare_unlock();
@@ -5103,7 +5109,11 @@ int clk_notifier_unregister(struct clk *clk, struct notifier_block *nb)
 		if (cn->clk == clk) {
 			ret = srcu_notifier_chain_unregister(&cn->notifier_head, nb);
 
-			clk->core->notifier_count--;
+			if (ret)
+				break;
+
+			if (!WARN_ON(!clk->core->notifier_count))
+				clk->core->notifier_count--;
 
 			/* XXX the notifier code should handle this better */
 			if (!cn->notifier_head.head) {

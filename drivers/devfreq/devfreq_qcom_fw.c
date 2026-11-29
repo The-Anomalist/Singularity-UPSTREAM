@@ -39,7 +39,6 @@ struct devfreq_qcom_fw {
 };
 
 static DEFINE_SPINLOCK(voter_lock);
-static unsigned int ftbl_row_size = FTBL_ROW_SIZE;
 
 static int devfreq_qcom_fw_target(struct device *dev, unsigned long *freq,
 				  u32 flags)
@@ -111,7 +110,7 @@ static void devfreq_qcom_remove_parent_opp(void *data)
 {
 	struct device *dev = data;
 
-	dev_pm_opp_remove_table(dev);
+	dev_pm_opp_remove_all_dynamic(dev);
 }
 
 static void devfreq_qcom_depopulate(void *data)
@@ -144,44 +143,79 @@ static int devfreq_qcom_populate_opp(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	u32 data, src, mult, i;
+	u32 row_size = FTBL_ROW_SIZE;
 	unsigned long freq, prev_freq = 0;
 	struct resource *res;
+	resource_size_t size;
 	void __iomem *ftbl_base;
+	unsigned int entries, added = 0;
+	int ret;
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ftbl-base");
-	if (!res) {
-		dev_err(dev, "Unable to find ftbl-base!\n");
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+					   "ftbl-base");
+	if (!res)
 		return -EINVAL;
+
+	size = resource_size(res);
+
+	if (of_find_property(dev->of_node,
+			     "qcom,ftbl-row-size", NULL)) {
+		ret = of_property_read_u32(dev->of_node,
+					  "qcom,ftbl-row-size",
+					  &row_size);
+		if (ret)
+			return ret;
 	}
 
-	ftbl_base = devm_ioremap(dev, res->start, resource_size(res));
-	if (!ftbl_base) {
-		dev_err(dev, "Unable to map ftbl-base\n");
+	if (row_size < sizeof(u32) ||
+	    row_size % sizeof(u32) ||
+	    size < sizeof(u32))
+		return -EINVAL;
+
+	entries = min_t(resource_size_t, FTBL_MAX_ENTRIES,
+			1 + (size - sizeof(u32)) / row_size);
+
+	ftbl_base = devm_ioremap(dev, res->start, size);
+	if (!ftbl_base)
 		return -ENOMEM;
-	}
 
-	of_property_read_u32(pdev->dev.of_node, "qcom,ftbl-row-size",
-						     &ftbl_row_size);
+	ret = 0;
 
-	for (i = 0; i < FTBL_MAX_ENTRIES; i++) {
-		data = readl_relaxed(ftbl_base + i * ftbl_row_size);
-		src = ((data & SRC_MASK) >> SRC_SHIFT);
-		mult = (data & MULT_MASK);
+	for (i = 0; i < entries; i++) {
+		data = readl_relaxed(ftbl_base +
+				    (resource_size_t)i * row_size);
+		src = (data & SRC_MASK) >> SRC_SHIFT;
+		mult = data & MULT_MASK;
 		freq = src ? XO_HZ * mult : INIT_HZ;
 
-		/*
-		 * Two of the same frequencies with the same core counts means
-		 * end of table.
-		 */
-		if (i > 0 && prev_freq == freq)
+		if (i && prev_freq == freq)
 			break;
 
-		dev_pm_opp_add(&pdev->dev, freq, 0);
+		if (!freq || (i && freq < prev_freq)) {
+			ret = -EINVAL;
+			break;
+		}
 
+		ret = dev_pm_opp_add(dev, freq, 0);
+		if (ret)
+			break;
+
+		added++;
 		prev_freq = freq;
 	}
 
 	devm_iounmap(dev, ftbl_base);
+
+	if (!ret && !added)
+		ret = -EINVAL;
+
+	if (ret) {
+		dev_pm_opp_remove_all_dynamic(dev);
+		dev_err(dev, "Invalid firmware OPP table: %d\n", ret);
+		return ret;
+	}
+
+	dev_dbg(dev, "Registered %u firmware OPPs\n", added);
 
 	return 0;
 }
@@ -283,7 +317,7 @@ static int devfreq_qcom_init_hw(struct platform_device *pdev)
 
 out:
 	if (ret)
-		dev_pm_opp_remove_table(dev);
+		dev_pm_opp_remove_all_dynamic(dev);
 	return ret;
 }
 
@@ -314,7 +348,7 @@ static int devfreq_qcom_copy_opp(struct device *src_dev, struct device *dst_dev)
 	}
 
 	if (ret)
-		dev_pm_opp_remove_table(dst_dev);
+		dev_pm_opp_remove_all_dynamic(dst_dev);
 	return ret;
 }
 
@@ -338,7 +372,7 @@ static void devfreq_qcom_remove_voter(void *data)
 
 	spin_unlock_irqrestore(&voter_lock, flags);
 
-	dev_pm_opp_remove_table(dev);
+	dev_pm_opp_remove_all_dynamic(dev);
 	dev_set_drvdata(dev, NULL);
 }
 

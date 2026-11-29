@@ -674,16 +674,28 @@ use_msm_bus:
 int devfreq_remove_devbw(struct device *dev)
 {
 	struct dev_data *d = dev_get_drvdata(dev);
-	int i;
+	int i, ret;
+
+	if (!d)
+		return -ENODEV;
+
+	ret = devfreq_remove_device(d->df);
+	if (ret)
+		return ret;
+
+	d->df = NULL;
 
 	if (d->use_icc) {
-		for (i = 0; i < d->num_icc_paths; i++)
-			icc_set_bw(d->icc_paths[i], 0, 0);
+		for (i = 0; i < d->num_icc_paths; i++) {
+			ret = icc_set_bw(d->icc_paths[i], 0, 0);
+			if (ret)
+				dev_warn(dev, "ICC release failed: %d\n",
+					 ret);
+		}
 	} else {
 		msm_bus_scale_unregister_client(d->bus_client);
 	}
 
-	devfreq_remove_device(d->df);
 	return 0;
 }
 

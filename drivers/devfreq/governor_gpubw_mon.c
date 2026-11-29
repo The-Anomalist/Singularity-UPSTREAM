@@ -117,7 +117,7 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 			struct msm_busmon_extended_profile,
 			profile);
 	struct devfreq_dev_status *stats = &df->last_status;
-	struct xstats b;
+	struct xstats b = { 0 };
 	int result;
 	int level = 0;
 	int act_level;
@@ -133,23 +133,37 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	int norm_ab;
 	unsigned long ab_mbytes = 0;
 
-	if (priv == NULL)
-		return 0;
+	if (!priv)
+		return -EINVAL;
 
-	stats->private_data = &b;
+	{
+		void *old_private = stats->private_data;
 
-	result = devfreq_update_stats(df);
+		stats->private_data = &b;
+		result = devfreq_update_stats(df);
+		stats->private_data = old_private;
+	}
+
+	if (result)
+		return result;
 
 	*freq = stats->current_frequency;
+
+	level = devfreq_get_freq_level(df, *freq);
+	if (level < 0)
+		return level;
+
+	if (!priv->bus.num || !priv->bus.index ||
+	    !priv->bus.up || !priv->bus.down)
+		return -EINVAL;
 
 	priv->bus.total_time += stats->total_time;
 	priv->bus.gpu_time += stats->busy_time;
 	priv->bus.ram_time += b.ram_time;
 	priv->bus.ram_wait += b.ram_wait;
 
-	level = devfreq_get_freq_level(df, stats->current_frequency);
-
-	if (priv->bus.total_time < bus_profile->sampling_ms)
+	if (!priv->bus.total_time ||
+	    priv->bus.total_time < bus_profile->sampling_ms)
 		return result;
 
 	norm_max_cycles = div64_u64(priv->bus.ram_time * 100,
@@ -216,6 +230,20 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	return result;
 }
 
+static void gpubw_free_tables(
+		struct devfreq_msm_adreno_tz_data *priv)
+{
+	kfree(priv->bus.up);
+	kfree(priv->bus.down);
+	kfree(priv->bus.p_up);
+	kfree(priv->bus.p_down);
+
+	priv->bus.up = NULL;
+	priv->bus.down = NULL;
+	priv->bus.p_up = NULL;
+	priv->bus.p_down = NULL;
+}
+
 static int gpubw_start(struct devfreq *devfreq)
 {
 	struct devfreq_msm_adreno_tz_data *priv;
@@ -225,43 +253,73 @@ static int gpubw_start(struct devfreq *devfreq)
 					struct msm_busmon_extended_profile,
 					profile);
 	unsigned int t1, t2 = 2 * HIST;
-	int i, bus_size;
+	int i, ret;
 
 
-	devfreq->data = bus_profile->private_data;
-	priv = devfreq->data;
+	priv = bus_profile->private_data;
 
-	bus_size = sizeof(u32) * priv->bus.num;
-	priv->bus.up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.down = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_down = kzalloc(bus_size, GFP_KERNEL);
-	if (priv->bus.up == NULL || priv->bus.down == NULL ||
-		priv->bus.p_up == NULL || priv->bus.p_down == NULL)
-		return -ENOMEM;
+	if (!priv || !priv->bus.num || !priv->bus.ib ||
+	    !priv->bus.index ||
+	    !priv->bus.ib[priv->bus.num - 1])
+		return -EINVAL;
+
+	if (priv->bus.up || priv->bus.down ||
+	    priv->bus.p_up || priv->bus.p_down)
+		return -EBUSY;
+
+	priv->bus.up = kcalloc(priv->bus.num,
+				sizeof(*priv->bus.up), GFP_KERNEL);
+	priv->bus.down = kcalloc(priv->bus.num,
+				sizeof(*priv->bus.down), GFP_KERNEL);
+	priv->bus.p_up = kcalloc(priv->bus.num,
+				sizeof(*priv->bus.p_up), GFP_KERNEL);
+	priv->bus.p_down = kcalloc(priv->bus.num,
+				sizeof(*priv->bus.p_down), GFP_KERNEL);
+
+	if (!priv->bus.up || !priv->bus.down ||
+	    !priv->bus.p_up || !priv->bus.p_down) {
+		ret = -ENOMEM;
+		goto free_tables;
+	}
 
 	/* Set up the cut-over percentages for the bus calculation. */
 	for (i = 0; i < priv->bus.num; i++) {
-		t1 = (u32)(100 * priv->bus.ib[i]) /
-				(u32)priv->bus.ib[priv->bus.num - 1];
-		priv->bus.p_up[i] = t1 - HIST;
-		priv->bus.p_down[i] = t2 - 2 * HIST;
+		t1 = div64_u64(100ULL * priv->bus.ib[i],
+				priv->bus.ib[priv->bus.num - 1]);
+		priv->bus.p_up[i] = t1 > HIST ?
+					t1 - HIST : 0;
+		priv->bus.p_down[i] = t2 > 2 * HIST ?
+					t2 - 2 * HIST : 0;
 		t2 = t1;
 	}
 	/* Set the upper-most and lower-most bounds correctly. */
 	priv->bus.p_down[0] = 0;
-	priv->bus.p_down[1] = (priv->bus.p_down[1] > (2 * HIST)) ?
-				priv->bus.p_down[1] : (2 * HIST);
+	if (priv->bus.num > 1)
+		priv->bus.p_down[1] =
+			max_t(s32, priv->bus.p_down[1], 2 * HIST);
 	if (priv->bus.num >= 1)
 		priv->bus.p_up[priv->bus.num - 1] = 100;
 	_update_cutoff(priv, priv->bus.max);
 
 	bus_profile->sampling_ms = LONG_FLOOR;
 
-	for (i = 0; gpubw_attr_list[i] != NULL; i++)
-		device_create_file(&devfreq->dev, gpubw_attr_list[i]);
+	for (i = 0; gpubw_attr_list[i] != NULL; i++) {
+		ret = device_create_file(&devfreq->dev,
+					 gpubw_attr_list[i]);
+		if (ret)
+			goto remove_attrs;
+	}
 
+	devfreq->data = priv;
 	return 0;
+
+remove_attrs:
+	while (i--)
+		device_remove_file(&devfreq->dev,
+				   gpubw_attr_list[i]);
+free_tables:
+	gpubw_free_tables(priv);
+	return ret;
 }
 
 static int gpubw_stop(struct devfreq *devfreq)
@@ -272,12 +330,8 @@ static int gpubw_stop(struct devfreq *devfreq)
 	for (i = 0; gpubw_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
 
-	if (priv) {
-		kfree(priv->bus.up);
-		kfree(priv->bus.down);
-		kfree(priv->bus.p_up);
-		kfree(priv->bus.p_down);
-	}
+	if (priv)
+		gpubw_free_tables(priv);
 	devfreq->data = NULL;
 	return 0;
 }
@@ -316,6 +370,7 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 				priv->bus.total_time = 0;
 				priv->bus.gpu_time = 0;
 				priv->bus.ram_time = 0;
+				priv->bus.ram_wait = 0;
 			}
 		}
 		break;

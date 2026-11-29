@@ -185,7 +185,6 @@ struct cdsprm {
 	struct dentry			*debugfs_dir;
 	struct dentry			*debugfs_file;
 	int (*set_l3_freq)(unsigned int freq_khz);
-	int (*set_l3_freq_cached)(unsigned int freq_khz);
 	int (*set_corner_limit)(enum cdsprm_npu_corner);
 	int (*set_corner_limit_cached)(enum cdsprm_npu_corner);
 	u32 *coreno;
@@ -194,6 +193,7 @@ struct cdsprm {
 };
 
 static struct cdsprm gcdsprm;
+static DEFINE_MUTEX(cdsprm_l3_callback_lock);
 static LIST_HEAD(cdsprm_list);
 static DECLARE_WAIT_QUEUE_HEAD(cdsprm_wq);
 
@@ -212,9 +212,11 @@ void cdsprm_register_cdspl3gov(struct cdsprm_l3 *arg)
 	if (!arg)
 		return;
 
+	mutex_lock(&cdsprm_l3_callback_lock);
 	spin_lock_irqsave(&gcdsprm.l3_lock, flags);
 	gcdsprm.set_l3_freq = arg->set_l3_freq;
 	spin_unlock_irqrestore(&gcdsprm.l3_lock, flags);
+	mutex_unlock(&cdsprm_l3_callback_lock);
 }
 EXPORT_SYMBOL(cdsprm_register_cdspl3gov);
 
@@ -453,9 +455,11 @@ void cdsprm_unregister_cdspl3gov(void)
 {
 	unsigned long flags;
 
+	mutex_lock(&cdsprm_l3_callback_lock);
 	spin_lock_irqsave(&gcdsprm.l3_lock, flags);
 	gcdsprm.set_l3_freq = NULL;
 	spin_unlock_irqrestore(&gcdsprm.l3_lock, flags);
+	mutex_unlock(&cdsprm_l3_callback_lock);
 }
 EXPORT_SYMBOL(cdsprm_unregister_cdspl3gov);
 
@@ -741,15 +745,14 @@ static int process_cdsp_request_thread(void *data)
 			SYSMON_CDSP_FEATURE_L3_RX)) {
 			l3_clock_khz = msg->fs.l3_struct.l3_clock_khz;
 
-			spin_lock_irqsave(&gcdsprm.l3_lock, flags);
-			gcdsprm.set_l3_freq_cached = gcdsprm.set_l3_freq;
-			spin_unlock_irqrestore(&gcdsprm.l3_lock, flags);
-
-			if (gcdsprm.set_l3_freq_cached) {
-				gcdsprm.set_l3_freq_cached(l3_clock_khz);
-				pr_debug("Set L3 clock %d done\n",
-					l3_clock_khz);
+			mutex_lock(&cdsprm_l3_callback_lock);
+			if (gcdsprm.set_l3_freq) {
+				result = gcdsprm.set_l3_freq(l3_clock_khz);
+				if (result)
+					pr_err_ratelimited("L3 request failed: %d\n",
+							   result);
 			}
+			mutex_unlock(&cdsprm_l3_callback_lock);
 		} else if (msg && (msg->feature_id ==
 				SYSMON_CDSP_FEATURE_NPU_LIMIT_RX)) {
 			mutex_lock(&gcdsprm.npu_activity_lock);
@@ -861,10 +864,8 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 	} else if (msg->feature_id == SYSMON_CDSP_FEATURE_L3_RX) {
 		dev_dbg(&dev->dev, "Processing L3 request\n");
 		spin_lock_irqsave(&gcdsprm.l3_lock, flags);
-		gcdsprm.set_l3_freq_cached = gcdsprm.set_l3_freq;
+		b_valid = !!gcdsprm.set_l3_freq;
 		spin_unlock_irqrestore(&gcdsprm.l3_lock, flags);
-		if (gcdsprm.set_l3_freq_cached)
-			b_valid = true;
 	} else if ((msg->feature_id == SYSMON_CDSP_FEATURE_NPU_CORNER_RX) &&
 			(gcdsprm.b_cx_limit_en)) {
 		gcdsprm.allowed_npu_corner = msg->fs.npu_corner.corner;

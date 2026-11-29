@@ -143,6 +143,7 @@ static int set_freq_table(struct devfreq *devfreq)
 		opp = dev_pm_opp_find_freq_ceil(devfreq->dev.parent, &freq);
 		if (IS_ERR(opp)) {
 			devm_kfree(devfreq->dev.parent, profile->freq_table);
+			profile->freq_table = NULL;
 			profile->max_state = 0;
 			return PTR_ERR(opp);
 		}
@@ -337,9 +338,9 @@ int update_devfreq(struct devfreq *devfreq)
 		flags |= DEVFREQ_FLAG_LEAST_UPPER_BOUND; /* Use LUB */
 	}
 
-	if (devfreq->profile->get_cur_freq)
-		devfreq->profile->get_cur_freq(devfreq->dev.parent, &cur_freq);
-	else
+	cur_freq = devfreq->previous_freq;
+	if (devfreq->profile->get_cur_freq &&
+	    devfreq->profile->get_cur_freq(devfreq->dev.parent, &cur_freq))
 		cur_freq = devfreq->previous_freq;
 
 	freqs.old = cur_freq;
@@ -377,12 +378,21 @@ static void devfreq_monitor(struct work_struct *work)
 					struct devfreq, work.work);
 
 	mutex_lock(&devfreq->lock);
+
+	if (devfreq->stop_polling ||
+	    !devfreq->profile->polling_ms ||
+	    !devfreq->governor)
+		goto out;
+
 	err = update_devfreq(devfreq);
 	if (err)
 		dev_err(&devfreq->dev, "dvfs failed with (%d) error\n", err);
 
-	queue_delayed_work(devfreq_wq, &devfreq->work,
-				msecs_to_jiffies(devfreq->profile->polling_ms));
+	if (!devfreq->stop_polling && devfreq->profile->polling_ms)
+		queue_delayed_work(devfreq_wq, &devfreq->work,
+			msecs_to_jiffies(devfreq->profile->polling_ms));
+
+out:
 	mutex_unlock(&devfreq->lock);
 }
 
@@ -397,10 +407,13 @@ static void devfreq_monitor(struct work_struct *work)
  */
 void devfreq_monitor_start(struct devfreq *devfreq)
 {
+	mutex_lock(&devfreq->lock);
 	INIT_DEFERRABLE_WORK(&devfreq->work, devfreq_monitor);
+	devfreq->stop_polling = false;
 	if (devfreq->profile->polling_ms)
 		queue_delayed_work(devfreq_wq, &devfreq->work,
 			msecs_to_jiffies(devfreq->profile->polling_ms));
+	mutex_unlock(&devfreq->lock);
 }
 EXPORT_SYMBOL(devfreq_monitor_start);
 
@@ -414,6 +427,10 @@ EXPORT_SYMBOL(devfreq_monitor_start);
  */
 void devfreq_monitor_stop(struct devfreq *devfreq)
 {
+	mutex_lock(&devfreq->lock);
+	devfreq->stop_polling = true;
+	mutex_unlock(&devfreq->lock);
+
 	cancel_delayed_work_sync(&devfreq->work);
 }
 EXPORT_SYMBOL(devfreq_monitor_stop);
@@ -539,16 +556,30 @@ static int devfreq_notifier_call(struct notifier_block *nb, unsigned long type,
 {
 	struct devfreq *devfreq = container_of(nb, struct devfreq, nb);
 	int err = -EINVAL;
+	long min_freq, max_freq;
 
 	mutex_lock(&devfreq->lock);
 
-	devfreq->scaling_min_freq = find_available_min_freq(devfreq);
-
-	devfreq->scaling_max_freq = find_available_max_freq(devfreq);
-	if (!devfreq->scaling_max_freq) {
-		devfreq->scaling_max_freq = ULONG_MAX;
+	min_freq = find_available_min_freq(devfreq);
+	if (min_freq < 0) {
+		err = min_freq;
 		goto out;
 	}
+
+	max_freq = find_available_max_freq(devfreq);
+	if (max_freq < 0) {
+		err = max_freq;
+		goto out;
+	}
+
+	if (min_freq > max_freq) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	devfreq->scaling_min_freq = min_freq;
+	devfreq->scaling_max_freq = max_freq ?
+					max_freq : ULONG_MAX;
 
 	err = update_devfreq(devfreq);
 
@@ -643,7 +674,7 @@ struct devfreq *devfreq_add_device(struct device *dev,
 		mutex_unlock(&devfreq->lock);
 		err = set_freq_table(devfreq);
 		if (err < 0)
-			goto err_out;
+			goto err_dev;
 		mutex_lock(&devfreq->lock);
 	}
 
@@ -703,6 +734,9 @@ struct devfreq *devfreq_add_device(struct device *dev,
 	if (err) {
 		dev_err(dev, "%s: Unable to start governor for the device\n",
 			__func__);
+		mutex_lock(&devfreq->lock);
+		devfreq->governor = NULL;
+		mutex_unlock(&devfreq->lock);
 		goto err_init;
 	}
 
@@ -733,15 +767,41 @@ EXPORT_SYMBOL(devfreq_add_device);
  */
 int devfreq_remove_device(struct devfreq *devfreq)
 {
+	int ret = 0;
+
 	if (!devfreq)
 		return -EINVAL;
 
-	if (devfreq->governor)
-		devfreq->governor->event_handler(devfreq,
-						 DEVFREQ_GOV_STOP, NULL);
-	device_unregister(&devfreq->dev);
+	mutex_lock(&devfreq->event_lock);
 
-	return 0;
+	if (devfreq->removing) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	devfreq->removing = true;
+
+	if (devfreq->governor) {
+		ret = devfreq->governor->event_handler(devfreq,
+					 DEVFREQ_GOV_STOP, NULL);
+		if (ret) {
+			devfreq->removing = false;
+			goto out;
+		}
+	}
+
+	mutex_lock(&devfreq->lock);
+	devfreq->governor = NULL;
+	devfreq->stop_polling = true;
+	mutex_unlock(&devfreq->lock);
+
+out:
+	mutex_unlock(&devfreq->event_lock);
+
+	if (!ret)
+		device_unregister(&devfreq->dev);
+
+	return ret;
 }
 EXPORT_SYMBOL(devfreq_remove_device);
 
@@ -869,7 +929,7 @@ int devfreq_suspend_device(struct devfreq *devfreq)
 		return -EINVAL;
 
 	mutex_lock(&devfreq->event_lock);
-	if (!devfreq->governor || devfreq->dev_suspended) {
+	if (devfreq->removing || !devfreq->governor || devfreq->dev_suspended) {
 		mutex_unlock(&devfreq->event_lock);
 		return 0;
 	}
@@ -898,7 +958,7 @@ int devfreq_resume_device(struct devfreq *devfreq)
 		return -EINVAL;
 
 	mutex_lock(&devfreq->event_lock);
-	if (!devfreq->governor || !devfreq->dev_suspended) {
+	if (devfreq->removing || !devfreq->governor || !devfreq->dev_suspended) {
 		mutex_unlock(&devfreq->event_lock);
 		return 0;
 	}
@@ -939,35 +999,33 @@ int devfreq_add_governor(struct devfreq_governor *governor)
 	list_add(&governor->node, &devfreq_governor_list);
 
 	list_for_each_entry(devfreq, &devfreq_list, node) {
-		int ret = 0;
+		int ret;
 		struct device *dev = devfreq->dev.parent;
 
-		if (!strncmp(devfreq->governor_name, governor->name,
-			     DEVFREQ_NAME_LEN)) {
-			/* The following should never occur */
-			if (devfreq->governor) {
-				dev_warn(dev,
-					 "%s: Governor %s already present\n",
-					 __func__, devfreq->governor->name);
-				ret = devfreq->governor->event_handler(devfreq,
-							DEVFREQ_GOV_STOP, NULL);
-				if (ret) {
-					dev_warn(dev,
-						 "%s: Governor %s stop = %d\n",
-						 __func__,
-						 devfreq->governor->name, ret);
-				}
-				/* Fall through */
-			}
-			devfreq->governor = governor;
-			ret = devfreq->governor->event_handler(devfreq,
-						DEVFREQ_GOV_START, NULL);
-			if (ret) {
-				dev_warn(dev, "%s: Governor %s start=%d\n",
-					 __func__, devfreq->governor->name,
-					 ret);
-			}
+		mutex_lock(&devfreq->event_lock);
+
+		if (strncmp(devfreq->governor_name, governor->name,
+			    DEVFREQ_NAME_LEN) ||
+		    devfreq->governor || devfreq->dev_suspended ||
+		    devfreq->removing)
+			goto next_device;
+
+		mutex_lock(&devfreq->lock);
+		devfreq->governor = governor;
+		mutex_unlock(&devfreq->lock);
+
+		ret = governor->event_handler(devfreq,
+					     DEVFREQ_GOV_START, NULL);
+		if (ret) {
+			dev_warn(dev, "Governor %s start failed: %d\n",
+				 governor->name, ret);
+			mutex_lock(&devfreq->lock);
+			devfreq->governor = NULL;
+			mutex_unlock(&devfreq->lock);
 		}
+
+next_device:
+		mutex_unlock(&devfreq->event_lock);
 	}
 
 err_out:
@@ -987,47 +1045,49 @@ int devfreq_remove_governor(struct devfreq_governor *governor)
 	struct devfreq *devfreq;
 	int err = 0;
 
-	if (!governor) {
-		pr_err("%s: Invalid parameters.\n", __func__);
+	if (!governor)
 		return -EINVAL;
-	}
 
 	mutex_lock(&devfreq_list_lock);
+
 	g = find_devfreq_governor(governor->name);
 	if (IS_ERR(g)) {
-		pr_err("%s: governor %s not registered\n", __func__,
-		       governor->name);
 		err = PTR_ERR(g);
-		goto err_out;
+		goto out;
 	}
+
+	if (g != governor) {
+		err = -EINVAL;
+		goto out;
+	}
+
 	list_for_each_entry(devfreq, &devfreq_list, node) {
-		int ret;
-		struct device *dev = devfreq->dev.parent;
+		mutex_lock(&devfreq->event_lock);
 
-		if (!strncmp(devfreq->governor_name, governor->name,
-			     DEVFREQ_NAME_LEN)) {
-			/* we should have a devfreq governor! */
-			if (!devfreq->governor) {
-				dev_warn(dev, "%s: Governor %s NOT present\n",
-					 __func__, governor->name);
-				continue;
-				/* Fall through */
-			}
-			ret = devfreq->governor->event_handler(devfreq,
-						DEVFREQ_GOV_STOP, NULL);
-			if (ret) {
-				dev_warn(dev, "%s: Governor %s stop=%d\n",
-					 __func__, devfreq->governor->name,
-					 ret);
-			}
-			devfreq->governor = NULL;
+		if (devfreq->governor != governor ||
+		    devfreq->removing) {
+			mutex_unlock(&devfreq->event_lock);
+			continue;
 		}
+
+		err = governor->event_handler(devfreq,
+					      DEVFREQ_GOV_STOP, NULL);
+		if (err) {
+			mutex_unlock(&devfreq->event_lock);
+			goto out;
+		}
+
+		mutex_lock(&devfreq->lock);
+		devfreq->governor = NULL;
+		devfreq->stop_polling = true;
+		mutex_unlock(&devfreq->lock);
+
+		mutex_unlock(&devfreq->event_lock);
 	}
 
-	list_del(&governor->node);
-err_out:
+	list_del_init(&governor->node);
+out:
 	mutex_unlock(&devfreq_list_lock);
-
 	return err;
 }
 EXPORT_SYMBOL(devfreq_remove_governor);
@@ -1043,10 +1103,17 @@ static DEVICE_ATTR_RO(name);
 static ssize_t governor_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
 {
-	if (!to_devfreq(dev)->governor)
-		return -EINVAL;
+	struct devfreq *df = to_devfreq(dev);
+	ssize_t ret;
 
-	return sprintf(buf, "%s\n", to_devfreq(dev)->governor->name);
+	mutex_lock(&df->event_lock);
+	if (!df->governor)
+		ret = -EINVAL;
+	else
+		ret = sprintf(buf, "%s\n", df->governor->name);
+	mutex_unlock(&df->event_lock);
+
+	return ret;
 }
 
 static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
@@ -1067,17 +1134,21 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 		ret = PTR_ERR(governor);
 		goto out;
 	}
-	if (df->governor == governor) {
-		ret = 0;
-		goto out;
-	} else if ((df->governor && df->governor->immutable) ||
-					governor->immutable) {
-		ret = -EINVAL;
-		goto out;
+	mutex_lock(&df->event_lock);
+
+	if (df->removing) {
+		ret = -ENODEV;
+		goto gov_stop_out;
 	}
 
-	mutex_lock(&df->event_lock);
-	if (df->dev_suspended) {
+	if (df->governor == governor) {
+		ret = 0;
+		goto gov_stop_out;
+	}
+
+	if (df->dev_suspended ||
+	    (df->governor && df->governor->immutable) ||
+	    governor->immutable) {
 		ret = -EINVAL;
 		goto gov_stop_out;
 	}
@@ -1089,19 +1160,35 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 			goto gov_stop_out;
 		}
 	}
+	mutex_lock(&df->lock);
 	prev_gov = df->governor;
 	df->governor = governor;
+	mutex_unlock(&df->lock);
 	strlcpy(df->governor_name, governor->name, DEVFREQ_NAME_LEN);
 	ret = df->governor->event_handler(df, DEVFREQ_GOV_START, NULL);
 	if (ret) {
 		dev_warn(dev, "%s: Governor %s not started(%d)\n",
 			 __func__, df->governor->name, ret);
+		mutex_lock(&df->lock);
+		df->governor = prev_gov;
+		mutex_unlock(&df->lock);
+
 		if (prev_gov) {
-			df->governor = prev_gov;
+			int rollback_ret;
+
 			strlcpy(df->governor_name, prev_gov->name,
 				DEVFREQ_NAME_LEN);
-			df->governor->event_handler(df, DEVFREQ_GOV_START,
-						    NULL);
+			rollback_ret = prev_gov->event_handler(
+				df, DEVFREQ_GOV_START, NULL);
+
+			if (rollback_ret) {
+				dev_err(dev,
+					"Governor %s rollback failed: %d\n",
+					prev_gov->name, rollback_ret);
+				mutex_lock(&df->lock);
+				df->governor = NULL;
+				mutex_unlock(&df->lock);
+			}
 		}
 	}
 
@@ -1194,16 +1281,19 @@ static ssize_t polling_interval_store(struct device *dev,
 	unsigned int value;
 	int ret;
 
-	if (!df->governor)
-		return -EINVAL;
-
 	ret = sscanf(buf, "%u", &value);
 	if (ret != 1)
 		return -EINVAL;
 
 	mutex_lock(&df->event_lock);
-	df->governor->event_handler(df, DEVFREQ_GOV_INTERVAL, &value);
-	ret = count;
+	if (!df->governor) {
+		ret = -EINVAL;
+	} else {
+		ret = df->governor->event_handler(
+			df, DEVFREQ_GOV_INTERVAL, &value);
+		if (!ret)
+			ret = count;
+	}
 	mutex_unlock(&df->event_lock);
 
 	return ret;
@@ -1337,7 +1427,8 @@ static ssize_t trans_stat_show(struct device *dev,
 	int i, j;
 	unsigned int max_state = devfreq->profile->max_state;
 
-	if (max_state == 0)
+	if (!max_state || !devfreq->trans_table ||
+	    !devfreq->time_in_state)
 		return sprintf(buf, "Not Supported.\n");
 
 	mutex_lock(&devfreq->lock);
@@ -1348,31 +1439,31 @@ static ssize_t trans_stat_show(struct device *dev,
 	}
 	mutex_unlock(&devfreq->lock);
 
-	len = sprintf(buf, "     From  :   To\n");
-	len += sprintf(buf + len, "           :");
+	len = scnprintf(buf, PAGE_SIZE, "     From  :   To\n");
+	len += scnprintf(buf + len, PAGE_SIZE - len, "           :");
 	for (i = 0; i < max_state; i++)
-		len += sprintf(buf + len, "%10lu",
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%10lu",
 				devfreq->profile->freq_table[i]);
 
-	len += sprintf(buf + len, "   time(ms)\n");
+	len += scnprintf(buf + len, PAGE_SIZE - len, "   time(ms)\n");
 
 	for (i = 0; i < max_state; i++) {
 		if (devfreq->profile->freq_table[i]
 					== devfreq->previous_freq) {
-			len += sprintf(buf + len, "*");
+			len += scnprintf(buf + len, PAGE_SIZE - len, "*");
 		} else {
-			len += sprintf(buf + len, " ");
+			len += scnprintf(buf + len, PAGE_SIZE - len, " ");
 		}
-		len += sprintf(buf + len, "%10lu:",
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%10lu:",
 				devfreq->profile->freq_table[i]);
 		for (j = 0; j < max_state; j++)
-			len += sprintf(buf + len, "%10u",
+			len += scnprintf(buf + len, PAGE_SIZE - len, "%10u",
 				devfreq->trans_table[(i * max_state) + j]);
-		len += sprintf(buf + len, "%10u\n",
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%10u\n",
 			jiffies_to_msecs(devfreq->time_in_state[i]));
 	}
 
-	len += sprintf(buf + len, "Total transition : %u\n",
+	len += scnprintf(buf + len, PAGE_SIZE - len, "Total transition : %u\n",
 					devfreq->total_trans);
 	return len;
 }

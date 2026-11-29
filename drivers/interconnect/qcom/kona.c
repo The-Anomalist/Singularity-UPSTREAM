@@ -750,6 +750,11 @@ static int kona_icc_commit_ipa_bcms(
 		struct kona_icc_provider *qp,
 		const struct kona_ipa_shadow_row *row);
 
+/*
+ * Serialize IPA result processing against provider publication
+ * and removal. Lock order: provider_lock -> vote_lock.
+ */
+static DEFINE_MUTEX(kona_ipa_provider_lock);
 static struct kona_icc_provider *kona_ipa_provider;
 
 void kona_icc_ipa_shadow_note_selected(unsigned int idx)
@@ -784,20 +789,21 @@ void kona_icc_ipa_shadow_note_legacy_result(unsigned int idx, int error)
 	struct kona_icc_provider *qp;
 	unsigned long flags;
 
+	mutex_lock(&kona_ipa_provider_lock);
 	spin_lock_irqsave(&kona_ipa_shadow.lock, flags);
 
 	if (idx >= ARRAY_SIZE(kona_ipa_shadow_rows)) {
 		kona_ipa_shadow.invalid++;
 		kona_ipa_shadow.last_error = error ? error : -EINVAL;
 		spin_unlock_irqrestore(&kona_ipa_shadow.lock, flags);
-		return;
+		goto out_unlock;
 	}
 
 	if (error) {
 		kona_ipa_shadow.failures++;
 		kona_ipa_shadow.last_error = error;
 		spin_unlock_irqrestore(&kona_ipa_shadow.lock, flags);
-		return;
+		goto out_unlock;
 	}
 
 	kona_ipa_shadow.applied++;
@@ -820,9 +826,12 @@ void kona_icc_ipa_shadow_note_legacy_result(unsigned int idx, int error)
 	 * after the eventual ownership handoff, RPMh submission. Never
 	 * execute it while holding the IPA shadow spinlock.
 	 */
-	qp = READ_ONCE(kona_ipa_provider);
+	qp = kona_ipa_provider;
 	if (qp)
 		kona_icc_commit_ipa_bcms(qp, row);
+
+out_unlock:
+	mutex_unlock(&kona_ipa_provider_lock);
 }
 EXPORT_SYMBOL_GPL(kona_icc_ipa_shadow_note_legacy_result);
 
@@ -1487,6 +1496,9 @@ struct kona_icc_provider {
 	struct kona_bcm_state ipa_bcms[KONA_IPA_BCM_COUNT];
 	struct kona_ipa_bcm_shadow ipa_bcm_shadow;
 
+	/* Serialize delayed-work submission against permanent teardown. */
+	spinlock_t work_lock;
+	bool shutting_down;
 	bool system_suspended;
 	atomic_t votes_paused;
 	/* Serialize logical-path updates that share a physical RPMh BCM. */
@@ -1504,8 +1516,6 @@ struct kona_icc_provider {
 	u64 *req_ib;
 	u64 *eff_ab;
 	u64 *eff_ib;
-	u64 *saved_ab;
-	u64 *saved_ib;
 	unsigned long resume_jiffies;
 	u8 resume_phase;
 	struct delayed_work retry_work;
@@ -1530,9 +1540,9 @@ struct kona_icc_provider {
 	unsigned long *dirty_nodes;
 	unsigned long *replay_scan_nodes;
 	spinlock_t dirty_lock;
-	bool display_active;
 	bool display_hints_available;
 	bool display_protection;
+	/* Zero means active; nonzero records the first powerdown. */
 	unsigned long display_off_jiffies;
 	struct notifier_block display_nb;
 	bool display_nb_registered;
@@ -1546,6 +1556,49 @@ struct kona_icc_provider {
         bool gpu_llcc_turbo;
 #endif
 };
+
+static void kona_icc_mod_work(struct kona_icc_provider *qp,
+			      struct delayed_work *work,
+			      unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&qp->work_lock, flags);
+	if (!qp->shutting_down)
+		mod_delayed_work(system_wq, work, delay);
+	spin_unlock_irqrestore(&qp->work_lock, flags);
+}
+
+static void kona_icc_schedule_work(struct kona_icc_provider *qp,
+				   struct delayed_work *work,
+				   unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&qp->work_lock, flags);
+	if (!qp->shutting_down)
+		schedule_delayed_work(work, delay);
+	spin_unlock_irqrestore(&qp->work_lock, flags);
+}
+
+static void kona_icc_stop_work(struct kona_icc_provider *qp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&qp->work_lock, flags);
+	WRITE_ONCE(qp->shutting_down, true);
+	spin_unlock_irqrestore(&qp->work_lock, flags);
+}
+
+static void kona_icc_drain_work(struct kona_icc_provider *qp)
+{
+	cancel_delayed_work_sync(&qp->resume_floor_work);
+	cancel_delayed_work_sync(&qp->cpu_downvote_work);
+	cancel_delayed_work_sync(&qp->cpu_afm_work);
+	cancel_delayed_work_sync(&qp->cpu_mem_afm_work);
+	cancel_delayed_work_sync(&qp->retry_work);
+}
+
 
 struct kona_icc_data {
         const struct kona_icc_node_desc *nodes;
@@ -2329,13 +2382,9 @@ static bool kona_icc_is_raw_role(const struct kona_icc_node_desc *desc)
 
 static bool kona_icc_is_replay_suppressed_path(const struct kona_icc_node_desc *desc)
 {
-	/*
-	 * IPA is an active runtime ICC consumer. Requests received while RPMh
-	 * voting is paused must remain dirty and be restored once programming is
-	 * available again.
-	 */
+	/* IPA physical bandwidth and replay belong to ipa3/msm_bus. */
 	if (desc->role == KONA_ROLE_IPA)
-		return false;
+		return true;
 
 	return kona_icc_is_crypto_path(desc) || kona_icc_is_raw_npu_path(desc) ||
 	       (!kona_display_raw_icc_enable && desc->role == KONA_ROLE_DISPLAY) ||
@@ -2349,11 +2398,11 @@ static bool kona_icc_is_policy_suppressed_path(const struct kona_icc_node_desc *
 {
 	/*
 	 * Keep the paths that recent safety fixes intentionally made raw/no-op
-	 * suppressed. CONFIG/PERIPHERAL/IPA nodes are CPU_MEM/CPU_LLCC-backed on
-	 * this virtual provider, so they may use the bounded floor policy; true RAW
-	 * nodes remain excluded unless they get a dedicated, validated bridge.
+	 * suppressed. IPA is externally owned and must retain its exact
+	 * logical request without synthetic floors or keepalive votes.
 	 */
-	return kona_icc_is_crypto_path(desc) ||
+	return desc->role == KONA_ROLE_IPA ||
+	       kona_icc_is_crypto_path(desc) ||
 	       kona_icc_is_raw_npu_path(desc) ||
 	       desc->role == KONA_ROLE_RAW ||
 	       ((!kona_gpu_raw_icc_enable || kona_gpu_policy_bypass_enable) &&
@@ -2785,7 +2834,7 @@ static inline bool kona_icc_display_runtime_active(struct kona_icc_provider *qp)
 	 * CPU/GPU/NPU clients but avoid applying stale display-state hints.
 	 */
 	return READ_ONCE(qp->display_hints_available) &&
-		READ_ONCE(qp->display_active) &&
+		(!READ_ONCE(qp->display_off_jiffies)) &&
 		!READ_ONCE(qp->system_suspended);
 }
 
@@ -2825,20 +2874,21 @@ static inline bool kona_icc_sleep_mode_active(struct kona_icc_provider *qp,
 	if (!READ_ONCE(qp->display_hints_available))
 		return false;
 
-	return !READ_ONCE(qp->display_active);
+	return !!READ_ONCE(qp->display_off_jiffies);
 }
 
 static unsigned int kona_icc_sleep_floor_percent(struct kona_icc_provider *qp)
 {
 	unsigned int floor_percent;
+	unsigned long off_j = READ_ONCE(qp->display_off_jiffies);
 
 	floor_percent = min_t(unsigned int, kona_sleep_perf_floor_percent, 100);
 	if (!kona_sleep_floor_decay_enable ||
 	    !kona_sleep_floor_decay_delay_ms ||
-	    !READ_ONCE(qp->display_off_jiffies))
+	    !off_j)
 		return floor_percent;
 
-	if (time_before(jiffies, READ_ONCE(qp->display_off_jiffies) +
+	if (time_before(jiffies, off_j +
 			msecs_to_jiffies(kona_sleep_floor_decay_delay_ms)))
 		return floor_percent;
 
@@ -2932,7 +2982,8 @@ static bool kona_icc_apply_keepalive_vote(struct kona_icc_provider *qp,
 	if (!keepalive)
 		return false;
 
-	display_inactive = !READ_ONCE(qp->display_active);
+	display_inactive = READ_ONCE(qp->display_hints_available) &&
+		READ_ONCE(qp->display_off_jiffies);
 	if (display_inactive &&
 	    desc->role != KONA_ROLE_DISPLAY &&
 	    desc->role != KONA_ROLE_IPA) {
@@ -4527,12 +4578,12 @@ static bool kona_icc_is_external_cached_path(
 		const struct kona_icc_node_desc *desc)
 {
 	/*
-	 * Storage and display retain external physical bandwidth owners while
-	 * their Kona raw writers are disabled. Their accepted ICC requests are
-	 * logical/cache state only and must not become contributors to a later
-	 * CPU_MEM/CPU_LLCC shared-resource write.
+	 * IPA remains physically owned by ipa3/msm_bus. Storage and display
+	 * also retain external ownership while their raw writers are disabled.
+	 * Logical requests must not leak into CPU_MEM/CPU_LLCC transactions.
 	 */
-	return (!kona_storage_raw_icc_enable &&
+	return desc->role == KONA_ROLE_IPA ||
+	       (!kona_storage_raw_icc_enable &&
 		kona_icc_is_storage_path(desc)) ||
 	       (!kona_display_raw_icc_enable &&
 		desc->role == KONA_ROLE_DISPLAY);
@@ -6809,7 +6860,7 @@ static void kona_icc_cpu_afm_evaluate(struct kona_icc_provider *qp,
 		state->held_peak = target_peak;
 		state->hold_until =
 			jiffies + msecs_to_jiffies(hold_ms);
-		mod_delayed_work(system_wq, expiry_work,
+		kona_icc_mod_work(qp, expiry_work,
 				 msecs_to_jiffies(hold_ms));
 	} else if (time_after_eq(jiffies, state->hold_until)) {
 		/*
@@ -6820,7 +6871,7 @@ static void kona_icc_cpu_afm_evaluate(struct kona_icc_provider *qp,
 		state->held_peak = target_peak;
 		state->hold_until =
 			jiffies + msecs_to_jiffies(hold_ms);
-		mod_delayed_work(system_wq, expiry_work,
+		kona_icc_mod_work(qp, expiry_work,
 				 msecs_to_jiffies(hold_ms));
 	} else if (target_avg > state->held_avg ||
 		   target_peak > state->held_peak) {
@@ -6832,7 +6883,7 @@ static void kona_icc_cpu_afm_evaluate(struct kona_icc_provider *qp,
 		state->held_peak = max(state->held_peak, target_peak);
 		state->hold_until =
 			jiffies + msecs_to_jiffies(hold_ms);
-		mod_delayed_work(system_wq, expiry_work,
+		kona_icc_mod_work(qp, expiry_work,
 				 msecs_to_jiffies(hold_ms));
 	}
 
@@ -7236,7 +7287,7 @@ kona_icc_build_ipa_bcm_group(struct kona_bcm_state *bcms,
 	return 0;
 }
 
-static int kona_icc_commit_ipa_bcms(
+static int __kona_icc_commit_ipa_bcms(
 		struct kona_icc_provider *qp,
 		const struct kona_ipa_shadow_row *row)
 {
@@ -7470,6 +7521,22 @@ static int kona_icc_commit_ipa_bcms(
 fail:
 	shadow->failures++;
 	shadow->last_error = ret;
+
+	return ret;
+}
+
+
+static int kona_icc_commit_ipa_bcms(
+		struct kona_icc_provider *qp,
+		const struct kona_ipa_shadow_row *row)
+{
+	int ret;
+
+	lockdep_assert_held(&kona_ipa_provider_lock);
+
+	mutex_lock(&qp->vote_lock);
+	ret = __kona_icc_commit_ipa_bcms(qp, row);
+	mutex_unlock(&qp->vote_lock);
 
 	return ret;
 }
@@ -7742,7 +7809,7 @@ static void kona_icc_hold_cpu_downvote(struct kona_icc_provider *qp,
 		qp->cpu_downvote_deadline = jiffies +
 			msecs_to_jiffies(kona_cpu_downvote_hold_ms);
 		delay = msecs_to_jiffies(kona_cpu_downvote_hold_ms);
-		mod_delayed_work(system_wq, &qp->cpu_downvote_work, delay);
+		kona_icc_mod_work(qp, &qp->cpu_downvote_work, delay);
 	}
 
 	if (time_before(jiffies, qp->cpu_downvote_deadline)) {
@@ -8081,6 +8148,12 @@ static bool kona_icc_vote_is_unchanged(struct kona_icc_provider *qp,
 
 static bool kona_icc_can_program(struct kona_icc_provider *qp, const char **reason)
 {
+	if (unlikely(READ_ONCE(qp->shutting_down))) {
+		if (reason)
+			*reason = "provider-shutdown";
+		return false;
+	}
+
 	if (unlikely(READ_ONCE(qp->system_suspended))) {
 		if (reason)
 			*reason = "system-suspended";
@@ -8105,6 +8178,9 @@ static void kona_icc_queue_replay(struct kona_icc_provider *qp, unsigned int del
 	unsigned long delay = msecs_to_jiffies(delay_ms);
 	unsigned long target = jiffies + delay;
 
+	if (READ_ONCE(qp->shutting_down))
+		return;
+
 	if (delayed_work_pending(&qp->retry_work)) {
 		unsigned long cur_target = READ_ONCE(qp->retry_work.timer.expires);
 
@@ -8114,7 +8190,7 @@ static void kona_icc_queue_replay(struct kona_icc_provider *qp, unsigned int del
 		}
 	}
 
-	mod_delayed_work(system_wq, &qp->retry_work, msecs_to_jiffies(delay_ms));
+	kona_icc_mod_work(qp, &qp->retry_work, msecs_to_jiffies(delay_ms));
 
 	if (kona_resume_debug)
 		dev_info_ratelimited(qp->provider.dev,
@@ -8334,7 +8410,7 @@ static bool kona_icc_replay_req_votes_phased(struct kona_icc_provider *qp)
 		 */
 		need_retry |= kona_icc_replay_req_votes_role(qp, KONA_ROLE_DISPLAY, true);
 		qp->resume_phase = 1;
-		schedule_delayed_work(&qp->retry_work,
+		kona_icc_schedule_work(qp, &qp->retry_work,
 				      msecs_to_jiffies(KONA_RESUME_PHASE1_DELAY_MS));
 		return need_retry;
 	case 1:
@@ -8371,7 +8447,7 @@ static bool kona_icc_replay_req_votes_phased(struct kona_icc_provider *qp)
 		need_retry |= kona_icc_replay_req_votes_role(qp, KONA_ROLE_STORAGE, false);
 		need_retry |= kona_icc_replay_req_votes_role(qp, KONA_ROLE_IPA, false);
 		qp->resume_phase = 2;
-		schedule_delayed_work(&qp->retry_work,
+		kona_icc_schedule_work(qp, &qp->retry_work,
 				      msecs_to_jiffies(KONA_RESUME_PHASE2_DELAY_MS));
 		return need_retry;
 	case 2:
@@ -8399,13 +8475,19 @@ static void kona_icc_cpu_downvote_workfn(struct work_struct *work)
 	 * immediately applies CPU fabric downvotes. The legacy residency worker
 	 * is useful only as fallback when modern ownership is unavailable.
 	 */
-	if (kona_icc_modern_cpu_authoritative(qp)) {
-		qp->cpu_downvote_deadline = 0;
-		qp->cpu_downvote_expired = true;
+	mutex_lock(&qp->vote_lock);
+
+	if (READ_ONCE(qp->shutting_down)) {
+		mutex_unlock(&qp->vote_lock);
 		return;
 	}
 
-	mutex_lock(&qp->vote_lock);
+	if (kona_icc_modern_cpu_authoritative(qp)) {
+		qp->cpu_downvote_deadline = 0;
+		qp->cpu_downvote_expired = true;
+		mutex_unlock(&qp->vote_lock);
+		return;
+	}
 	qp->cpu_downvote_deadline = 0;
 	qp->cpu_downvote_expired = true;
 	kona_icc_packed_force_generation(qp);
@@ -8430,7 +8512,8 @@ static void kona_icc_cpu_afm_workfn(struct work_struct *work)
 
 	mutex_lock(&qp->vote_lock);
 
-	if (!READ_ONCE(qp->system_suspended) &&
+	if (!READ_ONCE(qp->shutting_down) &&
+	    !READ_ONCE(qp->system_suspended) &&
 	    !atomic_read(&qp->votes_paused))
 		kona_icc_refresh_bcm_shadow(qp);
 
@@ -8450,7 +8533,8 @@ static void kona_icc_cpu_mem_afm_workfn(struct work_struct *work)
 
 	mutex_lock(&qp->vote_lock);
 
-	if (!READ_ONCE(qp->system_suspended) &&
+	if (!READ_ONCE(qp->shutting_down) &&
+	    !READ_ONCE(qp->system_suspended) &&
 	    !atomic_read(&qp->votes_paused))
 		kona_icc_refresh_bcm_shadow(qp);
 
@@ -8470,12 +8554,18 @@ static void kona_icc_resume_floor_workfn(struct work_struct *work)
 	 * Do not wake the legacy CPU floor/replay machinery merely because
 	 * an old resume-floor timer happened to expire.
 	 */
-	if (kona_icc_modern_cpu_authoritative(qp)) {
-		qp->resume_floor_deadline = 0;
+	mutex_lock(&qp->vote_lock);
+
+	if (READ_ONCE(qp->shutting_down)) {
+		mutex_unlock(&qp->vote_lock);
 		return;
 	}
 
-	mutex_lock(&qp->vote_lock);
+	if (kona_icc_modern_cpu_authoritative(qp)) {
+		qp->resume_floor_deadline = 0;
+		mutex_unlock(&qp->vote_lock);
+		return;
+	}
 	if (qp->resume_floor_deadline) {
 		qp->resume_floor_deadline = 0;
 		kona_icc_packed_force_generation(qp);
@@ -8783,19 +8873,6 @@ skip_perf_floor:
 		return 0;
 	}
 
-	/*
-	 * Track last-known non-zero DISPLAY votes so resume can re-assert
-	 * fabric bandwidth before dispcc/panel bring-up sequences.
-	 *
-	 * Preserve the remembered vote when a client requests 0/0 and we
-	 * synthesize a temporary fallback floor; otherwise a transient 0/0
-	 * would overwrite the remembered active vote with the tiny fallback.
-	 */
-	if (desc->role == KONA_ROLE_DISPLAY && (ab || ib) &&
-	    (avg_bw || peak_bw)) {
-		qp->saved_ab[index] = ab;
-		qp->saved_ib[index] = ib;
-	}
 
 	if (kona_cpu_model_stage() >= 4 && kona_icc_is_cpu_memory_path(desc)) {
 		bool skip_legacy = false;
@@ -8875,6 +8952,19 @@ skip_perf_floor:
 	 * do not send raw RPMh storage votes unless explicitly enabled for debug.
 	 */
 	if (kona_icc_is_storage_path(desc) && !kona_storage_raw_icc_enable) {
+		if (qp->last_ab)
+			qp->last_ab[index] = ab;
+		if (qp->last_ib)
+			qp->last_ib[index] = ib;
+		kona_icc_clear_dirty(qp, index);
+		return 0;
+	}
+
+	/*
+	 * IPA ICC paths are logical accounting endpoints.
+	 * ipa3/msm_bus remains the sole physical bandwidth owner.
+	 */
+	if (desc->role == KONA_ROLE_IPA) {
 		if (qp->last_ab)
 			qp->last_ab[index] = ab;
 		if (qp->last_ib)
@@ -9984,8 +10074,14 @@ static void kona_icc_unregister_sysfs(struct kona_icc_provider *qp)
 		return;
 
 	for (i = 0; i < qp->num_nodes; i++) {
-		if (qp->sysfs_nodes[i])
-			device_unregister(qp->sysfs_nodes[i]);
+		if (qp->sysfs_nodes[i]) {
+			struct device *dev = qp->sysfs_nodes[i];
+			void *data = dev_get_drvdata(dev);
+
+			qp->sysfs_nodes[i] = NULL;
+			device_unregister(dev);
+			kfree(data);
+		}
 	}
 }
 
@@ -10037,12 +10133,32 @@ static int kona_icc_register_sysfs(struct platform_device *pdev,
 	return 0;
 
 err_unregister:
-	while (i--) {
-		if (qp->sysfs_nodes[i])
-			device_unregister(qp->sysfs_nodes[i]);
+	kona_icc_unregister_sysfs(qp);
+	return ret;
+}
+
+/*
+ * Called under the ICC lifetime write lock. No new bandwidth
+ * or release callbacks can enter while clients are detached.
+ */
+static void kona_icc_disconnect(struct icc_path *path)
+{
+	struct kona_icc_client_vote *client = path->data;
+	struct kona_icc_provider *qp;
+
+	if (!client)
+		return;
+
+	qp = client->qp;
+	if (qp) {
+		mutex_lock(&qp->vote_lock);
+		list_del_init(&client->node);
+		client->qp = NULL;
+		mutex_unlock(&qp->vote_lock);
 	}
 
-	return ret;
+	path->data = NULL;
+	kfree(client);
 }
 
 static void kona_icc_release(struct icc_path *path)
@@ -10112,7 +10228,6 @@ static int kona_icc_display_notifier_cb(struct notifier_block *nb,
 		container_of(nb, struct kona_icc_provider, display_nb);
 	struct msm_drm_notifier *evdata = data;
 	int *blank;
-	int i;
 
 	if (event != MSM_DRM_EARLY_EVENT_BLANK && event != MSM_DRM_EVENT_BLANK)
 		return NOTIFY_DONE;
@@ -10120,22 +10235,22 @@ static int kona_icc_display_notifier_cb(struct notifier_block *nb,
 	if (!evdata || evdata->id != MSM_DRM_PRIMARY_DISPLAY || !evdata->data)
 		return NOTIFY_DONE;
 
+	if (READ_ONCE(qp->shutting_down))
+		return NOTIFY_DONE;
+
 	blank = evdata->data;
 
 	switch (*blank) {
 	case MSM_DRM_BLANK_UNBLANK:
-		WRITE_ONCE(qp->display_active, true);
 		WRITE_ONCE(qp->display_off_jiffies, 0);
 		break;
 	case MSM_DRM_BLANK_POWERDOWN:
-		WRITE_ONCE(qp->display_active, false);
-		WRITE_ONCE(qp->display_off_jiffies, jiffies);
-		for (i = 0; i < qp->num_nodes; i++) {
-			if (qp->nodes[i].role != KONA_ROLE_DISPLAY)
-				continue;
-			qp->saved_ab[i] = U64_MAX;
-			qp->saved_ib[i] = U64_MAX;
-		}
+		/*
+		 * Early and normal blank notifications can both arrive.
+		 * Preserve the first timestamp until unblank.
+		 */
+		cmpxchg(&qp->display_off_jiffies, 0UL,
+			jiffies ?: 1UL);
 		break;
 	default:
 		break;
@@ -10280,7 +10395,7 @@ static int kona_icc_resume(struct device *dev)
 	 *   - preserve the existing DISPLAY -> CPU/NPU -> GPU phased replay;
 	 *   - do not change any vote, floor, BCM, or RPMh batch calculation.
 	 */
-	mod_delayed_work(system_wq, &qp->resume_floor_work,
+	kona_icc_mod_work(qp, &qp->resume_floor_work,
 			 msecs_to_jiffies(KONA_RESUME_CPU_FLOOR_MS));
 	kona_icc_queue_replay(qp, KONA_RESUME_PHASE0_DELAY_MS,
 			      "resume-phase0");
@@ -10439,15 +10554,7 @@ static int kona_icc_probe(struct platform_device *pdev)
 	if (!qp->cpu_bus_clients)
 		return -ENOMEM;
 
-	qp->saved_ab = devm_kcalloc(&pdev->dev, qp->num_nodes, sizeof(u64),
-				  GFP_KERNEL);
-	if (!qp->saved_ab)
-		return -ENOMEM;
 
-	qp->saved_ib = devm_kcalloc(&pdev->dev, qp->num_nodes, sizeof(u64),
-				  GFP_KERNEL);
-	if (!qp->saved_ib)
-		return -ENOMEM;
 
 	qp->last_active_jiffies = devm_kcalloc(&pdev->dev, qp->num_nodes,
 					      sizeof(unsigned long), GFP_KERNEL);
@@ -10465,6 +10572,8 @@ static int kona_icc_probe(struct platform_device *pdev)
 	}
 
 	spin_lock_init(&qp->dirty_lock);
+	spin_lock_init(&qp->work_lock);
+	qp->shutting_down = false;
 	mutex_init(&qp->vote_lock);
 	INIT_LIST_HEAD(&qp->client_votes);
 
@@ -10484,7 +10593,6 @@ static int kona_icc_probe(struct platform_device *pdev)
 	atomic_set(&qp->replay_runs, 0);
 	atomic_set(&qp->display_replay_skips, 0);
 	atomic_set(&qp->replay_queue_skips, 0);
-	qp->display_active = true;
 	qp->display_hints_available = false;
 	qp->display_off_jiffies = 0;
 	qp->display_nb.notifier_call = kona_icc_display_notifier_cb;
@@ -10496,8 +10604,6 @@ static int kona_icc_probe(struct platform_device *pdev)
 		qp->req_ib[i] = U64_MAX;
 		qp->eff_ab[i] = U64_MAX;
 		qp->eff_ib[i] = U64_MAX;
-		qp->saved_ab[i] = U64_MAX;
-		qp->saved_ib[i] = U64_MAX;
 	}
 	kona_icc_mark_all_dirty(qp);
 
@@ -10506,6 +10612,7 @@ static int kona_icc_probe(struct platform_device *pdev)
         qp->provider.xlate = kona_icc_xlate;
         qp->provider.set = kona_icc_set;
         qp->provider.release = kona_icc_release;
+        qp->provider.disconnect = kona_icc_disconnect;
 
 	platform_set_drvdata(pdev, qp);
 
@@ -10513,12 +10620,73 @@ static int kona_icc_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_free_bitmaps;
 
+	/*
+	 * Resolve the physical BCM metadata required by IPA ICC migration.
+	 *
+	 * These objects are persistent provider state so later IPA ownership
+	 * stages can reuse their cmd-db address, unit, width and VCD.
+	 * ACV is solver-owned on Kona and is intentionally not represented
+	 * as a normal X/Y BCM.
+	 */
+	{
+		unsigned int bcm_i;
+
+		for (bcm_i = 0; bcm_i < KONA_IPA_BCM_COUNT; bcm_i++) {
+			struct kona_bcm_state *bcm = &qp->ipa_bcms[bcm_i];
+			int probe_ret;
+
+			probe_ret = kona_icc_cpu_bcm_metadata(qp, bcm);
+			if (probe_ret) {
+				bcm->last_error = probe_ret;
+
+				dev_err(&pdev->dev,
+					"kona-ipa-bcm: %s metadata failed ret=%d\n",
+					bcm->name, probe_ret);
+				continue;
+			}
+
+			bcm->last_error = 0;
+
+			dev_info(&pdev->dev,
+				 "kona-ipa-bcm: %s addr=%#x unit=%u width=%u vcd=%u\n",
+				 bcm->name, bcm->addr, bcm->unit,
+				 bcm->width, bcm->vcd);
+		}
+	}
+	if (kona_cpu_model_stage() >= 1) {
+		for (i = 0; i < KONA_CPU_BCM_COUNT; i++) {
+			ret = kona_icc_cpu_bcm_metadata(qp, &qp->cpu_bcms[i]);
+			if (ret == -EAGAIN) {
+				dev_err(&pdev->dev,
+					"kona-rpmh: %s metadata temporarily unavailable; first request will retry\n",
+					qp->cpu_bcms[i].name);
+				continue;
+			}
+			if (ret) {
+				qp->cpu_bcms[i].fallback = true;
+				qp->cpu_bcms[i].last_error = ret;
+				dev_err(&pdev->dev,
+					"kona-rpmh: fallback %s permanent metadata error=%d\n",
+					qp->cpu_bcms[i].name, ret);
+				/* Keep ownership coherent: all CPU aliases remain legacy. */
+				if (kona_cpu_model_stage() >= 4)
+					kona_rpmh_model = 1;
+			}
+		}
+	}
+	if (kona_cpu_model_stage() == 2 || kona_cpu_model_stage() == 3)
+		dev_err(&pdev->dev,
+			"kona-rpmh: stage %u validates metadata only: local CPU aliases cannot split SH4/SH0 ownership; legacy programming retained\n",
+			kona_cpu_model_stage());
+
+
 	ret = icc_provider_register(&qp->provider);
         if (ret)
 		goto err_free_bitmaps;
 
 	ret = kona_icc_register_sysfs(pdev, qp);
 	if (ret) {
+		kona_icc_stop_work(qp);
                 kona_icc_unregister_sysfs(qp);
                 icc_provider_unregister(&qp->provider);
 		goto err_free_bitmaps;
@@ -10595,65 +10763,6 @@ static int kona_icc_probe(struct platform_device *pdev)
 		"kona-rpmh: provider probe complete migration_stage=%u legacy_compat=%u\n",
 		kona_cpu_model_stage(), kona_rpmh_cpu_model);
 
-	/*
-	 * Resolve the physical BCM metadata required by IPA ICC migration.
-	 *
-	 * These objects are persistent provider state so later IPA ownership
-	 * stages can reuse their cmd-db address, unit, width and VCD.
-	 * ACV is solver-owned on Kona and is intentionally not represented
-	 * as a normal X/Y BCM.
-	 */
-	{
-		unsigned int bcm_i;
-
-		for (bcm_i = 0; bcm_i < KONA_IPA_BCM_COUNT; bcm_i++) {
-			struct kona_bcm_state *bcm = &qp->ipa_bcms[bcm_i];
-			int probe_ret;
-
-			probe_ret = kona_icc_cpu_bcm_metadata(qp, bcm);
-			if (probe_ret) {
-				bcm->last_error = probe_ret;
-
-				dev_err(&pdev->dev,
-					"kona-ipa-bcm: %s metadata failed ret=%d\n",
-					bcm->name, probe_ret);
-				continue;
-			}
-
-			bcm->last_error = 0;
-
-			dev_info(&pdev->dev,
-				 "kona-ipa-bcm: %s addr=%#x unit=%u width=%u vcd=%u\n",
-				 bcm->name, bcm->addr, bcm->unit,
-				 bcm->width, bcm->vcd);
-		}
-	}
-	if (kona_cpu_model_stage() >= 1) {
-		for (i = 0; i < KONA_CPU_BCM_COUNT; i++) {
-			ret = kona_icc_cpu_bcm_metadata(qp, &qp->cpu_bcms[i]);
-			if (ret == -EAGAIN) {
-				dev_err(&pdev->dev,
-					"kona-rpmh: %s metadata temporarily unavailable; first request will retry\n",
-					qp->cpu_bcms[i].name);
-				continue;
-			}
-			if (ret) {
-				qp->cpu_bcms[i].fallback = true;
-				qp->cpu_bcms[i].last_error = ret;
-				dev_err(&pdev->dev,
-					"kona-rpmh: fallback %s permanent metadata error=%d\n",
-					qp->cpu_bcms[i].name, ret);
-				/* Keep ownership coherent: all CPU aliases remain legacy. */
-				if (kona_cpu_model_stage() >= 4)
-					kona_rpmh_model = 1;
-			}
-		}
-	}
-	if (kona_cpu_model_stage() == 2 || kona_cpu_model_stage() == 3)
-		dev_err(&pdev->dev,
-			"kona-rpmh: stage %u validates metadata only: local CPU aliases cannot split SH4/SH0 ownership; legacy programming retained\n",
-			kona_cpu_model_stage());
-
 	mutex_lock(&kona_packed_param_lock);
 	kona_packed_provider = qp;
 
@@ -10684,11 +10793,16 @@ static int kona_icc_probe(struct platform_device *pdev)
 	 * Publish only after cmd-db metadata and provider state are ready.
 	 * IPA legacy-result tracking may now drive the shadow BCM builder.
 	 */
-	WRITE_ONCE(kona_ipa_provider, qp);
+	mutex_lock(&kona_ipa_provider_lock);
+	kona_ipa_provider = qp;
+	mutex_unlock(&kona_ipa_provider_lock);
 
         return 0;
 
 err_free_bitmaps:
+	kona_icc_stop_work(qp);
+	kona_icc_drain_work(qp);
+	platform_set_drvdata(pdev, NULL);
 	bitmap_free(qp->replay_scan_nodes);
 	qp->replay_scan_nodes = NULL;
 	bitmap_free(qp->dirty_nodes);
@@ -10699,32 +10813,21 @@ err_free_bitmaps:
 static int kona_icc_remove(struct platform_device *pdev)
 {
 	struct kona_icc_provider *qp = platform_get_drvdata(pdev);
-	struct kona_icc_client_vote *client, *tmp;
 
-	if (READ_ONCE(kona_ipa_provider) == qp)
-		WRITE_ONCE(kona_ipa_provider, NULL);
+	kona_icc_stop_work(qp);
+
+	mutex_lock(&kona_ipa_provider_lock);
+	if (kona_ipa_provider == qp)
+		kona_ipa_provider = NULL;
+	mutex_unlock(&kona_ipa_provider_lock);
 
 	mutex_lock(&kona_packed_param_lock);
 	if (kona_packed_provider == qp)
 		kona_packed_provider = NULL;
 	mutex_unlock(&kona_packed_param_lock);
 
-	cancel_delayed_work_sync(&qp->resume_floor_work);
-	cancel_delayed_work_sync(&qp->cpu_downvote_work);
-	cancel_delayed_work_sync(&qp->cpu_afm_work);
-	cancel_delayed_work_sync(&qp->cpu_mem_afm_work);
-	cancel_delayed_work_sync(&qp->retry_work);
+	icc_provider_unregister(&qp->provider);
 
-	/*
-	 * Provider removal normally follows ICC path release, but make teardown
-	 * robust against any remaining acquired clients.
-	 */
-	mutex_lock(&qp->vote_lock);
-	list_for_each_entry_safe(client, tmp, &qp->client_votes, node) {
-		list_del_init(&client->node);
-		client->qp = NULL;
-	}
-	mutex_unlock(&qp->vote_lock);
 
 	if (qp->display_nb_registered) {
 		msm_drm_unregister_client(&qp->display_nb);
@@ -10732,7 +10835,9 @@ static int kona_icc_remove(struct platform_device *pdev)
 	}
 
 	kona_icc_unregister_sysfs(qp);
-	icc_provider_unregister(&qp->provider);
+
+	/* All external producers are disconnected; drain remaining work. */
+	kona_icc_drain_work(qp);
 
 	mutex_lock(&kona_crypto_ce0_lock);
 	if (kona_crypto_ce0_client) {
@@ -10744,6 +10849,7 @@ static int kona_icc_remove(struct platform_device *pdev)
 
 	bitmap_free(qp->replay_scan_nodes);
 	bitmap_free(qp->dirty_nodes);
+	platform_set_drvdata(pdev, NULL);
 
 	return 0;
 }

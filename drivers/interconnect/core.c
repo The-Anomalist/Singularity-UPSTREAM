@@ -16,11 +16,19 @@
 #include <linux/suspend.h>
 #include <linux/property.h>
 #include <linux/rcupdate.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 
 static LIST_HEAD(icc_providers);
 static DEFINE_HASHTABLE(icc_providers_ht, 6);
 static DEFINE_MUTEX(icc_lock);
+
+/*
+ * Protect provider callbacks and acquired paths against removal.
+ * Readers remain concurrent; registration and removal are exclusive.
+ */
+static DECLARE_RWSEM(icc_lifetime_lock);
+static LIST_HEAD(icc_paths);
 static struct class *icc_class;
 static atomic_long_t icc_resume_seq = ATOMIC_LONG_INIT(0);
 
@@ -103,6 +111,7 @@ int icc_provider_register(struct icc_provider *provider)
 	if (!provider->of_node)
 		return -EINVAL;
 
+	down_write(&icc_lifetime_lock);
 	mutex_lock(&icc_lock);
 	hash_for_each_possible(icc_providers_ht, tmp, hlist,
 			       (unsigned long)provider->of_node) {
@@ -119,6 +128,7 @@ int icc_provider_register(struct icc_provider *provider)
 
 out_unlock:
 	mutex_unlock(&icc_lock);
+	up_write(&icc_lifetime_lock);
 
 	return ret;
 }
@@ -126,15 +136,34 @@ EXPORT_SYMBOL_GPL(icc_provider_register);
 
 void icc_provider_unregister(struct icc_provider *provider)
 {
+	struct icc_path *path;
+
 	if (!provider)
 		return;
 
+	down_write(&icc_lifetime_lock);
 	mutex_lock(&icc_lock);
 	hash_del_rcu(&provider->hlist);
 	list_del(&provider->node);
 	mutex_unlock(&icc_lock);
 
 	synchronize_rcu();
+
+	/*
+	 * All provider callbacks have drained. Disconnect private
+	 * provider state while preserving consumer-owned paths.
+	 */
+	list_for_each_entry(path, &icc_paths, lifetime_node) {
+		if (path->provider != provider)
+			continue;
+
+		if (provider->disconnect)
+			provider->disconnect(path);
+
+		path->provider = NULL;
+	}
+
+	up_write(&icc_lifetime_lock);
 }
 EXPORT_SYMBOL_GPL(icc_provider_unregister);
 
@@ -153,6 +182,7 @@ return ERR_PTR(-ENOMEM);
 path->provider = provider;
 path->id = spec->args[0];
 mutex_init(&path->lock);
+INIT_LIST_HEAD(&path->lifetime_node);
 
 return path;
 }
@@ -184,13 +214,21 @@ ret = of_parse_phandle_with_args(dev->of_node, "interconnects",
 if (ret)
 return ERR_PTR(ret);
 
+down_read(&icc_lifetime_lock);
 provider = icc_get_provider(spec.np);
 if (!provider) {
 of_node_put(spec.np);
+up_read(&icc_lifetime_lock);
 return ERR_PTR(-EPROBE_DEFER);
 }
 
 path = provider->xlate(provider, &spec);
+if (!IS_ERR_OR_NULL(path)) {
+    mutex_lock(&icc_lock);
+    list_add_tail(&path->lifetime_node, &icc_paths);
+    mutex_unlock(&icc_lock);
+}
+up_read(&icc_lifetime_lock);
 of_node_put(spec.np);
 
 return path;
@@ -247,10 +285,17 @@ void icc_put(struct icc_path *path)
 if (IS_ERR_OR_NULL(path))
 return;
 
+down_read(&icc_lifetime_lock);
+mutex_lock(&icc_lock);
+list_del_init(&path->lifetime_node);
+mutex_unlock(&icc_lock);
+
 if (path->provider && path->provider->release)
 path->provider->release(path);
 else
 kfree(path);
+
+up_read(&icc_lifetime_lock);
 }
 EXPORT_SYMBOL_GPL(icc_put);
 
@@ -279,7 +324,13 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 		return -EINVAL;
 
 	/* Keep the cache check and provider transaction atomic per path. */
+	down_read(&icc_lifetime_lock);
 	mutex_lock(&path->lock);
+
+	if (!path->provider) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
 
 	seq = atomic_long_read(&icc_resume_seq);
 	prev_avg = path->avg_bw;
@@ -334,6 +385,7 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	ret = 0;
 out_unlock:
 	mutex_unlock(&path->lock);
+	up_read(&icc_lifetime_lock);
 	return ret;
 }
 

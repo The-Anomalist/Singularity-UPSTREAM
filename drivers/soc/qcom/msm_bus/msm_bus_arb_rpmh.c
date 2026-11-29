@@ -156,18 +156,19 @@ static void bcm_add_bus_req(struct device *dev)
 				size_t cur_size = sizeof(struct link_node) *
 						bcm_dev->num_lnodes;
 
-				bcm_dev->num_lnodes += NUM_LNODES;
+
 				realloc_list = msm_bus_realloc_devmem(
 						dev,
 						bcm_dev->lnode_list,
 						cur_size,
 						sizeof(struct link_node) *
-						bcm_dev->num_lnodes,
+					(bcm_dev->num_lnodes + NUM_LNODES),
 								GFP_KERNEL);
 
 				if (!realloc_list)
 					goto exit_bcm_add_bus_req;
 
+				bcm_dev->num_lnodes += NUM_LNODES;
 				bcm_dev->lnode_list = realloc_list;
 				lnode = &bcm_dev->lnode_list[i];
 				lnode_idx = i;
@@ -227,23 +228,25 @@ static int gen_lnode(struct device *dev,
 			size_t cur_size = sizeof(struct link_node) *
 					cur_dev->num_lnodes;
 
-			cur_dev->num_lnodes += NUM_LNODES;
+
 			realloc_list = msm_bus_realloc_devmem(
 					dev,
 					cur_dev->lnode_list,
 					cur_size,
 					sizeof(struct link_node) *
-					cur_dev->num_lnodes, GFP_KERNEL);
+					(cur_dev->num_lnodes + NUM_LNODES), GFP_KERNEL);
 
 			if (!realloc_list)
 				goto exit_gen_lnode;
 
+			cur_dev->num_lnodes += NUM_LNODES;
 			cur_dev->lnode_list = realloc_list;
 			lnode = &cur_dev->lnode_list[i];
 			lnode_idx = i;
 		}
 	}
 
+	memset(lnode->alc_idx, 0, sizeof(lnode->alc_idx));
 	lnode->in_use = 1;
 	lnode->cl_name = cl_name;
 	if (next_hop == cur_dev->node_info->id) {
@@ -275,7 +278,8 @@ static int remove_lnode(struct msm_bus_node_device_type *cur_dev,
 	}
 
 	if (lnode_idx != -1) {
-		if (!cur_dev->num_lnodes ||
+		if (!cur_dev->lnode_list || lnode_idx < 0 ||
+				!cur_dev->num_lnodes ||
 				(lnode_idx > (cur_dev->num_lnodes - 1))) {
 			MSM_BUS_ERR("%s: Invalid Idx %d, num_lnodes %d",
 				__func__, lnode_idx, cur_dev->num_lnodes);
@@ -285,6 +289,8 @@ static int remove_lnode(struct msm_bus_node_device_type *cur_dev,
 
 		cur_dev->lnode_list[lnode_idx].next = -1;
 		cur_dev->lnode_list[lnode_idx].next_dev = NULL;
+		memset(cur_dev->lnode_list[lnode_idx].alc_idx, 0,
+		       sizeof(cur_dev->lnode_list[lnode_idx].alc_idx));
 		cur_dev->lnode_list[lnode_idx].in_use = 0;
 		cur_dev->lnode_list[lnode_idx].cl_name = NULL;
 	}
@@ -659,8 +665,11 @@ static void bcm_update_alc_req(struct msm_bus_node_device_type *dev, int ctx)
 		goto exit_bcm_update_alc_req;
 	}
 
-	for (i = 0; i < dev->num_lnodes; i++)
+	for (i = 0; i < dev->num_lnodes; i++) {
+		if (!dev->lnode_list[i].in_use)
+			continue;
 		max_alc = max(max_alc, dev->lnode_list[i].alc_idx[ctx]);
+	}
 
 	dev->node_bw[ctx].max_alc = max_alc;
 
@@ -763,10 +772,17 @@ exit_agg_bus_req:
 	return;
 }
 
-static void commit_data(void)
+static int commit_data(void)
 {
-	msm_bus_commit_data(&commit_list);
-	INIT_LIST_HEAD(&commit_list);
+	int ret;
+
+	list_splice_tail_init(&late_init_clist, &commit_list);
+	ret = msm_bus_commit_data(&commit_list);
+	if (ret)
+		pr_err_ratelimited("%s: physical commit failed: %d\n",
+				   __func__, ret);
+
+	return ret;
 }
 
 int commit_late_init_data(bool lock)
@@ -781,8 +797,13 @@ int commit_late_init_data(bool lock)
 	rc = bus_for_each_dev(&msm_bus_type, NULL, NULL,
 						bcm_remove_handoff_req);
 
-	msm_bus_commit_data(&late_init_clist);
-	INIT_LIST_HEAD(&late_init_clist);
+	{
+		int commit_ret;
+
+		commit_ret = msm_bus_commit_data(&late_init_clist);
+		if (!rc)
+			rc = commit_ret;
+	}
 
 	rt_mutex_unlock(&msm_bus_adhoc_lock);
 	return rc;
@@ -814,6 +835,36 @@ static void add_node_to_query_list(struct msm_bus_node_device_type *node)
 	}
 }
 
+/*
+ * Validate the complete route before modifying any bandwidth state.
+ * Callers must hold the arbitration lock.
+ */
+static int validate_update_route(struct device *dev, int idx)
+{
+	struct msm_bus_node_device_type *info;
+	struct link_node *link;
+	unsigned int hops = 0;
+
+	while (dev) {
+		if (IS_ERR(dev))
+			return -ENODEV;
+
+		info = to_msm_bus_node(dev);
+		if (!info || !info->lnode_list ||
+		    idx < 0 || idx >= info->num_lnodes)
+			return -ENXIO;
+
+		if (++hops > 4096)
+			return -ELOOP;
+
+		link = &info->lnode_list[idx];
+		dev = link->next_dev;
+		idx = link->next;
+	}
+
+	return hops ? 0 : -ENODEV;
+}
+
 static int update_path(struct device *src_dev, int dest, uint64_t act_req_ib,
 			uint64_t act_req_bw, uint64_t slp_req_ib,
 			uint64_t slp_req_bw, uint64_t cur_ib, uint64_t cur_bw,
@@ -838,6 +889,14 @@ static int update_path(struct device *src_dev, int dest, uint64_t act_req_ib,
 		ret = -ENXIO;
 		goto exit_update_path;
 	}
+
+	ret = validate_update_route(src_dev, src_idx);
+	if (ret) {
+		MSM_BUS_ERR("%s: Invalid route: %d",
+				__func__, ret);
+		goto exit_update_path;
+	}
+
 	curr_idx = src_idx;
 
 	while (next_dev) {
@@ -845,7 +904,7 @@ static int update_path(struct device *src_dev, int dest, uint64_t act_req_ib,
 
 		dev_info = to_msm_bus_node(next_dev);
 
-		if (curr_idx >= dev_info->num_lnodes) {
+		if (curr_idx < 0 || curr_idx >= dev_info->num_lnodes) {
 			MSM_BUS_ERR("%s: Invalid lnode Idx %d num lnodes %d",
 			 __func__, curr_idx, dev_info->num_lnodes);
 			ret = -ENXIO;
@@ -904,6 +963,11 @@ static int update_alc_vote(struct device *alc_dev, uint64_t act_req_fa_lat,
 	dev_info = to_msm_bus_node(alc_dev);
 	curr_idx = idx;
 
+	if (!dev_info || !dev_info->lnode_list) {
+		ret = -ENODEV;
+		goto exit_update_alc_vote;
+	}
+
 	if (curr_idx >= dev_info->num_lnodes) {
 		MSM_BUS_ERR("%s: Invalid lnode Idx %d num lnodes %d",
 				 __func__, curr_idx, dev_info->num_lnodes);
@@ -912,7 +976,7 @@ static int update_alc_vote(struct device *alc_dev, uint64_t act_req_fa_lat,
 	}
 
 	lnode = &dev_info->lnode_list[curr_idx];
-	if (!lnode) {
+	if (!lnode->in_use) {
 		MSM_BUS_ERR("%s: Invalid lnode ptr lnode %d",
 			 __func__, curr_idx);
 		ret = -ENXIO;
@@ -1104,12 +1168,15 @@ static void unregister_client_adhoc(uint32_t cl)
 	struct device *src_dev;
 
 	rt_mutex_lock(&msm_bus_adhoc_lock);
-	if (!cl) {
+	if (!cl || !handle_list.cl_list ||
+	    cl >= handle_list.num_entries) {
 		MSM_BUS_ERR("%s: Null cl handle passed unregister\n",
 				__func__);
 		goto exit_unregister_client;
 	}
 	client = handle_list.cl_list[cl];
+	if (!client)
+		goto exit_unregister_client;
 	pdata = client->pdata;
 	if (!pdata) {
 		MSM_BUS_ERR("%s: Null pdata passed to unregister\n",
@@ -1117,8 +1184,35 @@ static void unregister_client_adhoc(uint32_t cl)
 		goto exit_unregister_client;
 	}
 
+	if (pdata->alc) {
+		struct msm_bus_node_device_type *info;
+
+		if (!client->src_devs || !client->src_pnode ||
+		    IS_ERR_OR_NULL(client->src_devs[0]))
+			goto exit_unregister_client;
+
+		src_dev = client->src_devs[0];
+		info = to_msm_bus_node(src_dev);
+		lnode = client->src_pnode[0];
+
+		if (!info || !info->lnode_list ||
+		    lnode < 0 || lnode >= info->num_lnodes ||
+		    !info->lnode_list[lnode].in_use)
+			goto exit_unregister_client;
+
+		remove_lnode(info, lnode);
+
+		/* Rebuild dual state before active aggregation. */
+		bcm_update_alc_req(info, DUAL_CTX);
+		bcm_update_alc_req(info, ACTIVE_CTX);
+		add_node_to_clist(info);
+		commit_data();
+		put_device(src_dev);
+		goto free_client;
+	}
+
 	curr = client->curr;
-	if (curr >= pdata->num_usecases) {
+	if (curr < 0 || curr >= pdata->num_usecases) {
 		MSM_BUS_ERR("Invalid index Defaulting curr to 0");
 		curr = 0;
 	}
@@ -1136,6 +1230,7 @@ static void unregister_client_adhoc(uint32_t cl)
 	}
 	commit_data();
 	msm_bus_dbg_client_data(client->pdata, MSM_BUS_DBG_UNREGISTER, cl);
+free_client:
 	kfree(client->src_pnode);
 	kfree(client->src_devs);
 	kfree(client);
@@ -1251,12 +1346,22 @@ static uint32_t register_client_adhoc(struct msm_bus_scale_pdata *pdata)
 				__func__);
 			goto exit_invalid_data;
 		}
-		gen_lnode(dev, MSM_BUS_MAS_ALC, 0, pdata->name);
+		lnode[0] = gen_lnode(dev, MSM_BUS_MAS_ALC, 0,
+				     pdata->name);
+		if (lnode[0] < 0) {
+			put_device(dev);
+			goto exit_invalid_data;
+		}
 		bcm_add_bus_req(dev);
 
 		client->src_devs[0] = dev;
 
 		handle = gen_handle(client);
+		if (!handle) {
+			remove_lnode(to_msm_bus_node(dev), lnode[0]);
+			put_device(dev);
+			goto exit_invalid_data;
+		}
 		goto exit_register_client;
 	}
 
@@ -1324,7 +1429,7 @@ exit_register_client:
 }
 
 static int update_client_paths(struct msm_bus_client *client, bool log_trns,
-							unsigned int idx)
+							unsigned int idx, bool *staged)
 {
 	int lnode, src, dest, cur_idx;
 	uint64_t req_clk, req_bw, curr_clk, curr_bw, slp_clk, slp_bw;
@@ -1345,8 +1450,39 @@ static int update_client_paths(struct msm_bus_client *client, bool log_trns,
 		goto exit_update_client_paths;
 	}
 
+	if (!pdata->usecase || !client->src_pnode ||
+	    !client->src_devs || idx >= pdata->num_usecases ||
+	    !pdata->usecase[idx].vectors ||
+	    !pdata->usecase[0].vectors ||
+	    pdata->usecase[0].num_paths <= 0 ||
+	    pdata->usecase[idx].num_paths !=
+			pdata->usecase[0].num_paths)
+		return -EINVAL;
+
 	cur_idx = client->curr;
-	client->curr = idx;
+	if (cur_idx >= pdata->num_usecases && cur_idx >= 0)
+		return -EINVAL;
+
+	if (cur_idx >= 0 &&
+	    (!pdata->usecase[cur_idx].vectors ||
+	     pdata->usecase[cur_idx].num_paths !=
+			pdata->usecase[0].num_paths))
+		return -EINVAL;
+
+	/* Validate every path before changing any client vote. */
+	for (i = 0; i < pdata->usecase[0].num_paths; i++) {
+		if (pdata->usecase[idx].vectors[i].src !=
+		    pdata->usecase[0].vectors[i].src ||
+		    pdata->usecase[idx].vectors[i].dst !=
+		    pdata->usecase[0].vectors[i].dst)
+			return -EINVAL;
+
+		ret = validate_update_route(client->src_devs[i],
+					    client->src_pnode[i]);
+		if (ret)
+			return ret;
+	}
+
 	for (i = 0; i < pdata->usecase->num_paths; i++) {
 		src = pdata->usecase[idx].vectors[i].src;
 		dest = pdata->usecase[idx].vectors[i].dst;
@@ -1388,7 +1524,11 @@ static int update_client_paths(struct msm_bus_client *client, bool log_trns,
 		if (log_trns)
 			getpath_debug(src, lnode, pdata->active_only);
 	}
-	commit_data();
+	if (staged)
+		*staged = true;
+
+	ret = commit_data();
+	client->curr = idx;
 exit_update_client_paths:
 	return ret;
 }
@@ -1416,8 +1556,24 @@ static int update_client_alc(struct msm_bus_client *client, bool log_trns,
 		goto exit_update_client_alc;
 	}
 
+	if (!pdata->usecase_lat || !client->src_pnode ||
+	    !client->src_devs || idx >= pdata->num_usecases)
+		return -EINVAL;
+
 	cur_idx = client->curr;
-	client->curr = idx;
+
+	if (cur_idx >= 0) {
+		if (cur_idx >= pdata->num_usecases)
+			return -EINVAL;
+
+		cur_fal = pdata->usecase_lat[cur_idx].fal_ns;
+		cur_idle_time =
+			pdata->usecase_lat[cur_idx].idle_t_ns;
+	} else {
+		cur_fal = 0;
+		cur_idle_time = 0;
+	}
+
 	req_fal = pdata->usecase_lat[idx].fal_ns;
 	req_idle_time = pdata->usecase_lat[idx].idle_t_ns;
 	lnode = client->src_pnode[0];
@@ -1440,7 +1596,8 @@ static int update_client_alc(struct msm_bus_client *client, bool log_trns,
 				__func__, ret, pdata->active_only);
 		goto exit_update_client_alc;
 	}
-	commit_data();
+	ret = commit_data();
+	client->curr = idx;
 exit_update_client_alc:
 	return ret;
 }
@@ -1471,7 +1628,6 @@ static int query_usecase(struct msm_bus_client *client, bool log_trns,
 	}
 
 	cur_idx = client->curr;
-	client->curr = idx;
 	for (i = 0; i < pdata->usecase->num_paths; i++) {
 		src = pdata->usecase[idx].vectors[i].src;
 		dest = pdata->usecase[idx].vectors[i].dst;
@@ -1535,11 +1691,14 @@ static int update_context(uint32_t cl, bool active_only,
 					unsigned int ctx_idx)
 {
 	int ret = 0;
+	bool old_active_only;
+	bool staged = false;
 	struct msm_bus_scale_pdata *pdata;
 	struct msm_bus_client *client;
 
 	rt_mutex_lock(&msm_bus_adhoc_lock);
-	if (!cl) {
+	if (!cl || !handle_list.cl_list ||
+	    cl >= handle_list.num_entries) {
 		MSM_BUS_ERR("%s: Invalid client handle %d", __func__, cl);
 		ret = -ENXIO;
 		goto exit_update_context;
@@ -1556,12 +1715,7 @@ static int update_context(uint32_t cl, bool active_only,
 		ret = -ENXIO;
 		goto exit_update_context;
 	}
-	if (pdata->active_only == active_only) {
-		MSM_BUS_ERR("No change in context(%d==%d), skip\n",
-					pdata->active_only, active_only);
-		ret = -ENXIO;
-		goto exit_update_context;
-	}
+
 
 	if (ctx_idx >= pdata->num_usecases) {
 		MSM_BUS_ERR("Client %u passed invalid index: %d\n",
@@ -1570,11 +1724,14 @@ static int update_context(uint32_t cl, bool active_only,
 		goto exit_update_context;
 	}
 
+	old_active_only = pdata->active_only;
 	pdata->active_only = active_only;
 
 	msm_bus_dbg_client_data(client->pdata, ctx_idx, cl);
-	ret = update_client_paths(client, false, ctx_idx);
+	ret = update_client_paths(client, false, ctx_idx, &staged);
 	if (ret) {
+		if (!staged)
+			pdata->active_only = old_active_only;
 		pr_err("%s: Err updating path\n", __func__);
 		goto exit_update_context;
 	}
@@ -1596,7 +1753,8 @@ static int update_request_adhoc(uint32_t cl, unsigned int index)
 
 	rt_mutex_lock(&msm_bus_adhoc_lock);
 
-	if (!cl) {
+	if (!cl || !handle_list.cl_list ||
+	    cl >= handle_list.num_entries) {
 		MSM_BUS_ERR("%s: Invalid client handle %d", __func__, cl);
 		ret = -ENXIO;
 		goto exit_update_request;
@@ -1625,6 +1783,7 @@ static int update_request_adhoc(uint32_t cl, unsigned int index)
 	}
 
 	if (client->curr == index) {
+		ret = commit_data();
 		MSM_BUS_DBG("%s: Not updating client request idx %d unchanged",
 				__func__, index);
 		goto exit_update_request;
@@ -1634,13 +1793,14 @@ static int update_request_adhoc(uint32_t cl, unsigned int index)
 		log_transaction = true;
 
 	MSM_BUS_DBG("%s: cl: %u index: %d curr: %d num_paths: %d\n", __func__,
-		cl, index, client->curr, client->pdata->usecase->num_paths);
+		cl, index, client->curr,
+		pdata->usecase ? pdata->usecase->num_paths : 0);
 
 	if (pdata->alc)
 		ret = update_client_alc(client, log_transaction, index);
 	else {
 		msm_bus_dbg_client_data(client->pdata, index, cl);
-		ret = update_client_paths(client, log_transaction, index);
+		ret = update_client_paths(client, log_transaction, index, NULL);
 	}
 	if (ret) {
 		pr_err("%s: Err updating path\n", __func__);
@@ -1665,7 +1825,8 @@ static int query_client_usecase(struct msm_bus_tcs_usecase *tcs_usecase,
 
 	rt_mutex_lock(&msm_bus_adhoc_lock);
 
-	if (!cl) {
+	if (!cl || !handle_list.cl_list ||
+	    cl >= handle_list.num_entries) {
 		MSM_BUS_ERR("%s: Invalid client handle %d", __func__, cl);
 		ret = -ENXIO;
 		goto exit_query_client_usecase;
@@ -1697,7 +1858,8 @@ static int query_client_usecase(struct msm_bus_tcs_usecase *tcs_usecase,
 		log_transaction = true;
 
 	MSM_BUS_DBG("%s: cl: %u index: %d curr: %d num_paths: %d\n", __func__,
-		cl, index, client->curr, client->pdata->usecase->num_paths);
+		cl, index, client->curr,
+		pdata->usecase ? pdata->usecase->num_paths : 0);
 	ret = query_usecase(client, log_transaction, index, tcs_usecase);
 	if (ret) {
 		pr_err("%s: Err updating path\n", __func__);
@@ -1723,7 +1885,8 @@ static int query_client_usecase_all(struct msm_bus_tcs_handle *tcs_handle,
 
 	rt_mutex_lock(&msm_bus_adhoc_lock);
 
-	if (!cl) {
+	if (!cl || !handle_list.cl_list ||
+	    cl >= handle_list.num_entries) {
 		MSM_BUS_ERR("%s: Invalid client handle %d", __func__, cl);
 		ret = -ENXIO;
 		goto exit_query_client_usecase_all;
@@ -1783,7 +1946,7 @@ static int update_bw_adhoc(struct msm_bus_client_handle *cl, u64 ab, u64 ib)
 
 	rt_mutex_lock(&msm_bus_adhoc_lock);
 
-	if (!cl) {
+	if (IS_ERR_OR_NULL(cl)) {
 		MSM_BUS_ERR("%s: Invalid client handle %p", __func__, cl);
 		ret = -ENXIO;
 		goto exit_update_request;
@@ -1796,7 +1959,7 @@ static int update_bw_adhoc(struct msm_bus_client_handle *cl, u64 ab, u64 ib)
 
 	if (cl->active_only) {
 		if ((cl->cur_act_ib == ib) && (cl->cur_act_ab == ab)) {
-			MSM_BUS_DBG("%s:no change in request", cl->name);
+			ret = commit_data();
 			goto exit_update_request;
 		}
 		act_ib = ib;
@@ -1805,7 +1968,7 @@ static int update_bw_adhoc(struct msm_bus_client_handle *cl, u64 ab, u64 ib)
 		dual_ab = 0;
 	} else {
 		if ((cl->cur_dual_ib == ib) && (cl->cur_dual_ab == ab)) {
-			MSM_BUS_DBG("%s:no change in request", cl->name);
+			ret = commit_data();
 			goto exit_update_request;
 		}
 		dual_ib = ib;
@@ -1824,7 +1987,7 @@ static int update_bw_adhoc(struct msm_bus_client_handle *cl, u64 ab, u64 ib)
 		goto exit_update_request;
 	}
 
-	commit_data();
+	ret = commit_data();
 	cl->cur_act_ib = act_ib;
 	cl->cur_act_ab = act_ab;
 	cl->cur_dual_ib = dual_ib;
@@ -1843,9 +2006,10 @@ static int update_bw_context(struct msm_bus_client_handle *cl, u64 act_ab,
 				u64 act_ib, u64 dual_ib, u64 dual_ab)
 {
 	int ret = 0;
+	bool old_active_only;
 
 	rt_mutex_lock(&msm_bus_adhoc_lock);
-	if (!cl) {
+	if (IS_ERR_OR_NULL(cl)) {
 		MSM_BUS_ERR("Invalid client handle %p", cl);
 		ret = -ENXIO;
 		goto exit_change_context;
@@ -1855,22 +2019,23 @@ static int update_bw_context(struct msm_bus_client_handle *cl, u64 act_ab,
 		(cl->cur_act_ab == act_ab) &&
 		(cl->cur_dual_ib == dual_ib) &&
 		(cl->cur_dual_ab == dual_ab)) {
-		MSM_BUS_ERR("No change in vote");
+		ret = commit_data();
 		goto exit_change_context;
 	}
 
-	if (!dual_ab && !dual_ib)
-		cl->active_only = true;
+	old_active_only = cl->active_only;
+	cl->active_only = !dual_ab && !dual_ib;
 	msm_bus_dbg_rec_transaction(cl, cl->cur_act_ab, cl->cur_dual_ib);
 	ret = update_path(cl->mas_dev, cl->slv, act_ib, act_ab, dual_ib,
-				dual_ab, cl->cur_act_ab, cl->cur_act_ab,
+				dual_ab, cl->cur_act_ib, cl->cur_act_ab,
 				cl->first_hop, cl->active_only);
 	if (ret) {
+		cl->active_only = old_active_only;
 		MSM_BUS_ERR("%s: Update path failed! %d active_only %d\n",
 				__func__, ret, cl->active_only);
 		goto exit_change_context;
 	}
-	commit_data();
+	ret = commit_data();
 	cl->cur_act_ib = act_ib;
 	cl->cur_act_ab = act_ab;
 	cl->cur_dual_ib = dual_ib;
@@ -1884,7 +2049,7 @@ exit_change_context:
 static void unregister_adhoc(struct msm_bus_client_handle *cl)
 {
 	rt_mutex_lock(&msm_bus_adhoc_lock);
-	if (!cl) {
+	if (IS_ERR_OR_NULL(cl)) {
 		MSM_BUS_ERR("%s: Null cl handle passed unregister\n",
 				__func__);
 		goto exit_unregister_client;

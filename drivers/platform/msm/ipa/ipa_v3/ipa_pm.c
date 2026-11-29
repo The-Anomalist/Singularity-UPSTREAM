@@ -371,8 +371,16 @@ static int do_clk_scaling(void)
 
 
 	if (ipa_pm_ctx->clk_scaling.cur_vote != new_th_idx) {
+		int ret;
+
+		ret = ipa3_set_clock_plan_from_pm(new_th_idx);
+		if (ret) {
+			pr_err_ratelimited("IPA PM: clock plan %d failed: %d\n",
+					   new_th_idx, ret);
+			return ret;
+		}
+
 		ipa_pm_ctx->clk_scaling.cur_vote = new_th_idx;
-		ipa3_set_clock_plan_from_pm(ipa_pm_ctx->clk_scaling.cur_vote);
 	}
 
 	IPA_PM_DBG_LOW("new idx is at %d\n", ipa_pm_ctx->clk_scaling.cur_vote);

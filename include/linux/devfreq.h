@@ -176,6 +176,7 @@ struct devfreq {
 
 	struct srcu_notifier_head transition_notifier_list;
 	bool dev_suspended;
+	bool removing;
 };
 
 struct devfreq_freqs {

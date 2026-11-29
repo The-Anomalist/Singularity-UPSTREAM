@@ -1081,6 +1081,34 @@ int fragmentation_index(struct zone *zone, unsigned int order)
 	fill_contig_page_info(zone, order, &info);
 	return __fragmentation_index(order, &info);
 }
+
+/*
+ * Percentage of buddy free pages residing in blocks smaller
+ * than the requested order. Empty zones do not benefit from
+ * proactive compaction.
+ */
+unsigned int extfrag_for_order(struct zone *zone, unsigned int order)
+{
+	struct contig_page_info info;
+	unsigned long suitable_pages;
+
+	if (order >= MAX_ORDER)
+		return 0;
+
+	fill_contig_page_info(zone, order, &info);
+
+	if (!info.free_pages)
+		return 0;
+
+	suitable_pages = info.free_blocks_suitable << order;
+
+	if (suitable_pages >= info.free_pages)
+		return 0;
+
+	return div64_ul(
+		(u64)(info.free_pages - suitable_pages) * 100,
+		info.free_pages);
+}
 #endif
 
 #if defined(CONFIG_PROC_FS) || defined(CONFIG_SYSFS) || defined(CONFIG_NUMA)

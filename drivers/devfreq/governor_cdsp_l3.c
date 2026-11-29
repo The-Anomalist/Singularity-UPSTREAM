@@ -21,23 +21,32 @@
 struct cdspl3 {
 	struct device_node *of_node;
 	struct devfreq *df;
-	unsigned int l3_freq_hz;
+	unsigned long l3_freq_hz;
 };
 
 static struct cdspl3 p_me;
 
 static int cdsp_l3_request_callback(unsigned int freq_khz)
 {
-	if (p_me.df) {
-		mutex_lock(&p_me.df->lock);
-		p_me.l3_freq_hz = freq_khz * 1000;
-		update_devfreq(p_me.df);
-		mutex_unlock(&p_me.df->lock);
-	} else {
-		pr_err("CDSP L3 request for %dKHz not served\n", freq_khz);
+	struct devfreq *df = p_me.df;
+	unsigned long old_freq;
+	int ret;
+
+	if (!df)
 		return -ENODEV;
-	}
-	return 0;
+
+	if (freq_khz > ULONG_MAX / 1000UL)
+		return -ERANGE;
+
+	mutex_lock(&df->lock);
+	old_freq = p_me.l3_freq_hz;
+	p_me.l3_freq_hz = (unsigned long)freq_khz * 1000UL;
+	ret = update_devfreq(df);
+	if (ret)
+		p_me.l3_freq_hz = old_freq;
+	mutex_unlock(&df->lock);
+
+	return ret;
 }
 
 static struct cdsprm_l3 cdsprm = {
@@ -62,6 +71,9 @@ static int gov_start(struct devfreq *df)
 		return -ENODEV;
 	}
 
+	if (p_me.df)
+		return -EBUSY;
+
 	p_me.df = df;
 	p_me.l3_freq_hz = 0;
 	/*
@@ -73,19 +85,29 @@ static int gov_start(struct devfreq *df)
 	/*
 	 * Send governor start message to CDSP RM driver
 	 */
+	if (ret) {
+		p_me.df = NULL;
+		return ret;
+	}
+
 	cdsprm_register_cdspl3gov(&cdsprm);
 
-	return ret;
+	return 0;
 }
 
 static int gov_stop(struct devfreq *df)
 {
-	p_me.df = 0;
-	p_me.l3_freq_hz = 0;
-	/*
-	 * Send governor stop message to CDSP RM driver
-	 */
+	if (p_me.df != df)
+		return -ENODEV;
+
+	/* Drain in-flight requests before clearing governor state. */
 	cdsprm_unregister_cdspl3gov();
+
+	mutex_lock(&df->lock);
+	p_me.df = NULL;
+	p_me.l3_freq_hz = 0;
+	mutex_unlock(&df->lock);
+
 	return 0;
 }
 
