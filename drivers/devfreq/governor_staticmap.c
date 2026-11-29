@@ -32,6 +32,7 @@ struct static_map_gov {
 	struct devfreq_governor	*gov;
 	struct devfreq		*df;
 	bool			mon_started;
+	bool			notifier_registered;
 	struct list_head	list;
 	void			*orig_data;
 	unsigned long		resume_freq;
@@ -39,7 +40,7 @@ struct static_map_gov {
 
 static LIST_HEAD(static_map_list);
 static DEFINE_MUTEX(static_map_lock);
-static DEFINE_MUTEX(state_lock);
+static DEFINE_MUTEX(registration_lock);
 static int static_use_cnt;
 
 static struct static_map_gov *find_static_map_node(struct devfreq *df)
@@ -94,14 +95,17 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 
 	if (!of_find_property(of_node, prop_name, &len))
 		return NULL;
+	if (len <= 0 || len % sizeof(data))
+		return NULL;
+
 	len /= sizeof(data);
 
-	if (len % NUM_COLS || len == 0)
+	if (len % NUM_COLS || len < 2 * NUM_COLS)
 		return NULL;
 	nf = len / NUM_COLS;
 
-	tbl = devm_kzalloc(dev, (nf + 1) * sizeof(struct core_dev_map),
-			GFP_KERNEL);
+	tbl = devm_kcalloc(dev, nf + 1, sizeof(*tbl),
+			   GFP_KERNEL);
 	if (!tbl)
 		return NULL;
 
@@ -114,6 +118,14 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 									ret);
 			return NULL;
 		}
+		if ((!i && data) ||
+		    (i && data <= tbl[i - 1].core_mhz)) {
+			dev_err(dev,
+				"Invalid static-map clock entry %d: %u\n",
+				i, data);
+			return NULL;
+		}
+
 		tbl[i].core_mhz = data;
 
 		ret = of_property_read_u32_index(of_node, prop_name, j + 1,
@@ -141,110 +153,174 @@ static int devfreq_static_map_get_freq(struct devfreq *df,
 
 	return 0;
 }
-static int devfreq_clock_change_notify_cb(struct notifier_block *nb,
-				       unsigned long action, void *ptr)
+static int devfreq_clock_change_notify_cb(
+		struct notifier_block *nb,
+		unsigned long action, void *ptr)
 {
 	struct clk_notifier_data *data = ptr;
 	struct static_map_gov *d;
+	struct devfreq *df;
 	int ret;
 
 	if (action != POST_RATE_CHANGE)
 		return NOTIFY_OK;
 
-	mutex_lock(&state_lock);
-	d = container_of(nb, struct static_map_gov, clock_change_nb);
+	if (!data || IS_ERR_VALUE(data->new_rate))
+		return NOTIFY_OK;
 
-	mutex_lock(&d->df->lock);
-	d->dev_clk_cur_freq = data->new_rate;
-	if (IS_ERR_VALUE(d->dev_clk_cur_freq)) {
-		mutex_unlock(&d->df->lock);
-		mutex_unlock(&state_lock);
-		return d->dev_clk_cur_freq;
-	}
-	d->dev_clk_cur_freq = d->dev_clk_cur_freq / 1000;
+	d = container_of(nb, struct static_map_gov,
+			 clock_change_nb);
 
-	ret = update_devfreq(d->df);
+	df = READ_ONCE(d->df);
+	if (!df)
+		return NOTIFY_OK;
+
+	mutex_lock(&df->lock);
+
+	if (df->governor_data_detached || df->data != d)
+		goto unlock;
+
+	d->dev_clk_cur_freq = data->new_rate / 1000;
+
+	ret = update_devfreq(df);
 	if (ret)
-		dev_err(d->dev,
+		dev_err_ratelimited(d->dev,
 			"Unable to update freq on request %d\n", ret);
-	mutex_unlock(&d->df->lock);
-	mutex_unlock(&state_lock);
 
-	return 0;
+unlock:
+	mutex_unlock(&df->lock);
+	return NOTIFY_OK;
 }
 
-static int devfreq_static_map_ev_handler(struct devfreq *df,
-					unsigned int event, void *data)
+static int devfreq_static_map_ev_handler(
+		struct devfreq *df,
+		unsigned int event, void *data)
 {
+	struct static_map_gov *d;
+	unsigned long previous;
 	int ret = 0;
-	struct static_map_gov *gov_node;
 
-	mutex_lock(&state_lock);
-	gov_node = find_static_map_node(df);
-	if (!gov_node) {
-		mutex_unlock(&state_lock);
-		dev_err(df->dev.parent,
-				"Unable to find static map governor!\n");
+	d = find_static_map_node(df);
+	if (!d)
 		return -ENODEV;
-	}
 
 	switch (event) {
 	case DEVFREQ_GOV_START:
-		gov_node->clock_change_nb.notifier_call =
-						devfreq_clock_change_notify_cb;
-		gov_node->orig_data = df->data;
-		gov_node->df = df;
-		df->data = gov_node;
-		ret = clk_notifier_register(gov_node->dev_clk,
-					&gov_node->clock_change_nb);
-		if (ret) {
-			dev_err(df->dev.parent,
-				"Failed to register clock change notifier %d\n",
-									ret);
+		mutex_lock(&df->lock);
+		if (d->df) {
+			mutex_unlock(&df->lock);
+			return -EBUSY;
 		}
+
+		d->clock_change_nb.notifier_call =
+			devfreq_clock_change_notify_cb;
+		d->orig_data = df->data;
+		df->data = d;
+		df->governor_data_detached = true;
+		WRITE_ONCE(d->df, df);
+		mutex_unlock(&df->lock);
+
+		ret = clk_notifier_register(d->dev_clk,
+					    &d->clock_change_nb);
+
+		mutex_lock(&df->lock);
+		if (ret) {
+			df->data = d->orig_data;
+			d->orig_data = NULL;
+			WRITE_ONCE(d->df, NULL);
+		} else {
+			d->notifier_registered = true;
+			df->governor_data_detached = false;
+		}
+		mutex_unlock(&df->lock);
 		break;
+
 	case DEVFREQ_GOV_STOP:
-		ret = clk_notifier_unregister(gov_node->dev_clk,
-						&gov_node->clock_change_nb);
-		if (ret) {
-			dev_err(df->dev.parent,
-				"Failed to register clock change notifier %d\n",
-									ret);
+		if (d->notifier_registered) {
+			ret = clk_notifier_unregister(d->dev_clk,
+						      &d->clock_change_nb);
+			if (ret)
+				return ret;
+			d->notifier_registered = false;
 		}
-		df->data = gov_node->orig_data;
-		gov_node->orig_data = NULL;
+
+		mutex_lock(&df->lock);
+		df->governor_data_detached = true;
+		df->data = d->orig_data;
+		d->orig_data = NULL;
+		d->resume_freq = 0;
+		WRITE_ONCE(d->df, NULL);
+		mutex_unlock(&df->lock);
 		break;
+
 	case DEVFREQ_GOV_SUSPEND:
-		ret = clk_notifier_unregister(gov_node->dev_clk,
-						&gov_node->clock_change_nb);
-		if (ret) {
-			dev_err(df->dev.parent,
-				"Failed to unregister clk notifier %d\n", ret);
+		if (d->notifier_registered) {
+			ret = clk_notifier_unregister(d->dev_clk,
+						      &d->clock_change_nb);
+			if (ret)
+				return ret;
+			d->notifier_registered = false;
 		}
+
 		mutex_lock(&df->lock);
-		gov_node->resume_freq = gov_node->dev_clk_cur_freq;
-		gov_node->dev_clk_cur_freq = 0;
-		update_devfreq(df);
+		d->resume_freq = d->dev_clk_cur_freq;
+		d->dev_clk_cur_freq = 0;
+		ret = update_devfreq(df);
+		if (ret)
+			d->dev_clk_cur_freq = d->resume_freq;
 		mutex_unlock(&df->lock);
+
+		if (ret) {
+			int restore;
+
+			restore = clk_notifier_register(d->dev_clk,
+							&d->clock_change_nb);
+			if (!restore)
+				d->notifier_registered = true;
+			else
+				dev_err(d->dev,
+					"Notifier recovery failed: %d\n",
+					restore);
+		}
 		break;
+
 	case DEVFREQ_GOV_RESUME:
-		ret = clk_notifier_register(gov_node->dev_clk,
-						&gov_node->clock_change_nb);
-		if (ret) {
-			dev_err(df->dev.parent,
-				"Failed to register clock change notifier %d\n",
-									ret);
+		if (!d->notifier_registered) {
+			ret = clk_notifier_register(d->dev_clk,
+						    &d->clock_change_nb);
+			if (ret)
+				return ret;
+			d->notifier_registered = true;
 		}
+
 		mutex_lock(&df->lock);
-		gov_node->dev_clk_cur_freq = gov_node->resume_freq;
-		update_devfreq(df);
-		gov_node->resume_freq = 0;
+		previous = d->dev_clk_cur_freq;
+		d->dev_clk_cur_freq = d->resume_freq;
+		ret = update_devfreq(df);
+		if (ret)
+			d->dev_clk_cur_freq = previous;
+		else
+			d->resume_freq = 0;
 		mutex_unlock(&df->lock);
+
+		if (ret) {
+			int restore;
+
+			restore = clk_notifier_unregister(d->dev_clk,
+							  &d->clock_change_nb);
+			if (!restore)
+				d->notifier_registered = false;
+			else
+				dev_err(d->dev,
+					"Notifier rollback failed: %d\n",
+					restore);
+		}
 		break;
+
 	default:
 		break;
 	}
-	mutex_unlock(&state_lock);
+
 	return ret;
 }
 static struct devfreq_governor devfreq_gov_static_map = {
@@ -253,10 +329,15 @@ static struct devfreq_governor devfreq_gov_static_map = {
 	.event_handler = devfreq_static_map_ev_handler,
 };
 
+static void static_map_put_node(void *data)
+{
+	of_node_put(data);
+}
+
 static int gov_static_map_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct static_map_gov *d;
+	struct static_map_gov *d, *existing;
 	int ret;
 	const char *dev_clk_name;
 
@@ -283,24 +364,43 @@ static int gov_static_map_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	ret = devm_add_action_or_reset(dev, static_map_put_node,
+				       d->of_node);
+	if (ret)
+		return ret;
+
 	d->freq_map = init_core_dev_map(dev, NULL, "qcom,core-dev-table");
 	if (!d->freq_map) {
 		dev_err(dev, "Couldn't find the core-dev freq table!\n");
 		return -EINVAL;
 	}
+	INIT_LIST_HEAD(&d->list);
+	mutex_lock(&registration_lock);
+
 	mutex_lock(&static_map_lock);
+	list_for_each_entry(existing, &static_map_list, list) {
+		if (existing->of_node == d->of_node) {
+			mutex_unlock(&static_map_lock);
+			mutex_unlock(&registration_lock);
+			return -EEXIST;
+		}
+	}
+
 	list_add_tail(&d->list, &static_map_list);
 	mutex_unlock(&static_map_lock);
-
-	mutex_lock(&state_lock);
 	d->gov = &devfreq_gov_static_map;
 	if (!static_use_cnt)
 		ret = devfreq_add_governor(&devfreq_gov_static_map);
 	if (ret)
 		dev_err(dev, "Failed to add governor %d\n", ret);
-	if (!ret)
+	if (!ret) {
 		static_use_cnt++;
-	mutex_unlock(&state_lock);
+	} else {
+		mutex_lock(&static_map_lock);
+		list_del_init(&d->list);
+		mutex_unlock(&static_map_lock);
+	}
+	mutex_unlock(&registration_lock);
 
 	return ret;
 }

@@ -177,6 +177,8 @@ struct devfreq {
 	struct srcu_notifier_head transition_notifier_list;
 	bool dev_suspended;
 	bool removing;
+	/* Protected by lock; private governor data is unavailable. */
+	bool governor_data_detached;
 };
 
 struct devfreq_freqs {

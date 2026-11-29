@@ -35,8 +35,8 @@ static void _update_cutoff(struct devfreq_msm_adreno_tz_data *priv,
 
 	priv->bus.max = norm_max;
 	for (i = 0; i < priv->bus.num; i++) {
-		priv->bus.up[i] = priv->bus.p_up[i] * norm_max / 100;
-		priv->bus.down[i] = priv->bus.p_down[i] * norm_max / 100;
+		priv->bus.up[i] = div_u64((u64)priv->bus.p_up[i] * norm_max, 100);
+		priv->bus.down[i] = div_u64((u64)priv->bus.p_down[i] * norm_max, 100);
 	}
 }
 
@@ -62,7 +62,14 @@ static ssize_t cur_ab_show(struct device *dev,
 					struct msm_busmon_extended_profile,
 					profile);
 
-	return scnprintf(buf, PAGE_SIZE, "%llu\n", bus_profile->ab_mbytes);
+	ssize_t ret;
+
+	mutex_lock(&df->lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%llu\n",
+			bus_profile->ab_mbytes);
+	mutex_unlock(&df->lock);
+
+	return ret;
 }
 
 static ssize_t sampling_interval_show(struct device *dev,
@@ -74,7 +81,14 @@ static ssize_t sampling_interval_show(struct device *dev,
 					struct msm_busmon_extended_profile,
 					profile);
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", bus_profile->sampling_ms);
+	ssize_t ret;
+
+	mutex_lock(&df->lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%d\n",
+			bus_profile->sampling_ms);
+	mutex_unlock(&df->lock);
+
+	return ret;
 }
 
 static ssize_t sampling_interval_store(struct device *dev,
@@ -93,7 +107,9 @@ static ssize_t sampling_interval_store(struct device *dev,
 	if (ret)
 		return ret;
 
+	mutex_lock(&df->lock);
 	bus_profile->sampling_ms = value;
+	mutex_unlock(&df->lock);
 
 	return count;
 }
@@ -211,7 +227,8 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 		norm_ab = div64_u64(priv->bus.ram_time * 100,
 				    priv->bus.total_time);
 		/* Calculate AB in Mega Bytes and roundup in BW_STEP */
-		ab_mbytes = (norm_ab * priv->bus.width * 1000000ULL) >> 20;
+		ab_mbytes = ((u64)norm_ab * priv->bus.width *
+			     1000000ULL) >> 20;
 		bus_profile->ab_mbytes = roundup(ab_mbytes, BW_STEP);
 	} else if (bus_profile->flag) {
 		/* Re-calculate the AB percentage for a new IB vote */
@@ -301,7 +318,9 @@ static int gpubw_start(struct devfreq *devfreq)
 		priv->bus.p_up[priv->bus.num - 1] = 100;
 	_update_cutoff(priv, priv->bus.max);
 
+	mutex_lock(&devfreq->lock);
 	bus_profile->sampling_ms = LONG_FLOOR;
+	mutex_unlock(&devfreq->lock);
 
 	for (i = 0; gpubw_attr_list[i] != NULL; i++) {
 		ret = device_create_file(&devfreq->dev,
@@ -310,7 +329,10 @@ static int gpubw_start(struct devfreq *devfreq)
 			goto remove_attrs;
 	}
 
+	mutex_lock(&devfreq->lock);
 	devfreq->data = priv;
+	devfreq->governor_data_detached = false;
+	mutex_unlock(&devfreq->lock);
 	return 0;
 
 remove_attrs:
@@ -324,15 +346,22 @@ free_tables:
 
 static int gpubw_stop(struct devfreq *devfreq)
 {
-	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
+	struct devfreq_msm_adreno_tz_data *priv;
 	int i;
+
+	mutex_lock(&devfreq->lock);
+	devfreq->governor_data_detached = true;
+	priv = devfreq->data;
+	mutex_unlock(&devfreq->lock);
 
 	for (i = 0; gpubw_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
 
+	mutex_lock(&devfreq->lock);
 	if (priv)
 		gpubw_free_tables(priv);
 	devfreq->data = NULL;
+	mutex_unlock(&devfreq->lock);
 	return 0;
 }
 
@@ -340,7 +369,6 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 				unsigned int event, void *data)
 {
 	int result = 0;
-	unsigned long freq;
 	struct device_node *node = devfreq->dev.parent->of_node;
 
 	/*
@@ -350,15 +378,18 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 	if (!of_device_is_compatible(node, "qcom,kgsl-busmon"))
 		return -EINVAL;
 
+	if (event == DEVFREQ_GOV_START) {
+		mutex_lock(&devfreq->lock);
+		devfreq->governor_data_detached = true;
+		mutex_unlock(&devfreq->lock);
+		return gpubw_start(devfreq);
+	}
+
+	if (event == DEVFREQ_GOV_STOP)
+		return gpubw_stop(devfreq);
+
 	mutex_lock(&devfreq->lock);
-	freq = devfreq->previous_freq;
 	switch (event) {
-	case DEVFREQ_GOV_START:
-		result = gpubw_start(devfreq);
-		break;
-	case DEVFREQ_GOV_STOP:
-		result = gpubw_stop(devfreq);
-		break;
 	case DEVFREQ_GOV_RESUME:
 		/* TODO ..... */
 		/* ret = update_devfreq(devfreq); */

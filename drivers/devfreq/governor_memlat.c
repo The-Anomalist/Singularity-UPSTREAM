@@ -201,10 +201,15 @@ static int gov_start(struct devfreq *df)
 		return -ENODEV;
 	}
 	hw = node->hw;
+	if (hw->df)
+		return -EBUSY;
 
-	hw->df = df;
+	mutex_lock(&df->lock);
 	node->orig_data = df->data;
 	df->data = node;
+	df->governor_data_detached = false;
+	hw->df = df;
+	mutex_unlock(&df->lock);
 
 	ret = start_monitor(df);
 	if (ret)
@@ -212,9 +217,12 @@ static int gov_start(struct devfreq *df)
 
 	return 0;
 err_start:
+	mutex_lock(&df->lock);
+	df->governor_data_detached = true;
 	df->data = node->orig_data;
 	node->orig_data = NULL;
 	hw->df = NULL;
+	mutex_unlock(&df->lock);
 	return ret;
 }
 
@@ -289,9 +297,13 @@ static void gov_stop(struct devfreq *df)
 	struct memlat_hwmon *hw = node->hw;
 
 	stop_monitor(df);
+
+	mutex_lock(&df->lock);
+	df->governor_data_detached = true;
 	df->data = node->orig_data;
 	node->orig_data = NULL;
 	hw->df = NULL;
+	mutex_unlock(&df->lock);
 }
 
 static int devfreq_memlat_get_freq(struct devfreq *df,

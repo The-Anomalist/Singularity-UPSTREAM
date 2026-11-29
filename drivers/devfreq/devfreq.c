@@ -187,7 +187,7 @@ int devfreq_update_status(struct devfreq *devfreq, unsigned long freq)
 	}
 
 	if (lev != prev_lev) {
-		devfreq->trans_table[(prev_lev *
+		devfreq->trans_table[((size_t)prev_lev *
 				devfreq->profile->max_state) + lev]++;
 		devfreq->total_trans++;
 	}
@@ -310,6 +310,9 @@ int update_devfreq(struct devfreq *devfreq)
 		WARN(true, "devfreq->lock must be locked by the caller.\n");
 		return -EINVAL;
 	}
+
+	if (devfreq->governor_data_detached)
+		return -EAGAIN;
 
 	if (!devfreq->governor)
 		return -EINVAL;
@@ -505,10 +508,11 @@ EXPORT_SYMBOL(devfreq_monitor_resume);
  */
 void devfreq_interval_update(struct devfreq *devfreq, unsigned int *delay)
 {
-	unsigned int cur_delay = devfreq->profile->polling_ms;
+	unsigned int cur_delay;
 	unsigned int new_delay = *delay;
 
 	mutex_lock(&devfreq->lock);
+	cur_delay = devfreq->profile->polling_ms;
 	devfreq->profile->polling_ms = new_delay;
 
 	if (devfreq->stop_polling)
@@ -613,6 +617,9 @@ static void devfreq_dev_release(struct device *dev)
 	mutex_destroy(&devfreq->lock);
 	mutex_destroy(&devfreq->event_lock);
 	srcu_cleanup_notifier_head(&devfreq->transition_notifier_list);
+	mutex_destroy(&devfreq->transition_notifier_list.mutex);
+	kfree(devfreq->trans_table);
+	kfree(devfreq->time_in_state);
 	kfree(devfreq);
 }
 
@@ -634,7 +641,8 @@ struct devfreq *devfreq_add_device(struct device *dev,
 	int err = 0;
 	long freq;
 
-	if (!dev || !profile || !governor_name) {
+	if (!dev || !profile || !governor_name ||
+	    !profile->target) {
 		dev_err(dev, "%s: Invalid parameters.\n", __func__);
 		return ERR_PTR(-EINVAL);
 	}
@@ -678,6 +686,13 @@ struct devfreq *devfreq_add_device(struct device *dev,
 		mutex_lock(&devfreq->lock);
 	}
 
+	if (!devfreq->profile->max_state ||
+	    !devfreq->profile->freq_table) {
+		err = -EINVAL;
+		mutex_unlock(&devfreq->lock);
+		goto err_dev;
+	}
+
 	freq = find_available_min_freq(devfreq);
 	if (freq < 0) {
 		mutex_unlock(&devfreq->lock);
@@ -694,29 +709,57 @@ struct devfreq *devfreq_add_device(struct device *dev,
 	}
 	devfreq->max_freq = devfreq->scaling_max_freq = freq;
 
-	dev_set_name(&devfreq->dev, "%s", dev_name(dev));
-	err = device_register(&devfreq->dev);
+	/*
+	 * Prepare statistics before publishing the device.
+	 * The release callback owns these allocations.
+	 */
+	devfreq->trans_table =
+		kzalloc(array3_size(sizeof(unsigned int),
+				   devfreq->profile->max_state,
+				   devfreq->profile->max_state),
+			GFP_KERNEL);
+
+	devfreq->time_in_state =
+		kcalloc(devfreq->profile->max_state,
+			sizeof(unsigned long), GFP_KERNEL);
+
+	if (!devfreq->trans_table || !devfreq->time_in_state) {
+		err = -ENOMEM;
+		mutex_unlock(&devfreq->lock);
+		goto err_dev;
+	}
+
+	devfreq->last_stat_updated = jiffies;
+
+	/*
+	 * Device registration can invoke the release callback on
+	 * failure, so initialize SRCU before publishing the device.
+	 */
+	mutex_init(&devfreq->transition_notifier_list.mutex);
+	err = init_srcu_struct(&devfreq->transition_notifier_list.srcu);
+	if (err) {
+		mutex_destroy(&devfreq->transition_notifier_list.mutex);
+		mutex_unlock(&devfreq->lock);
+		goto err_dev;
+	}
+	devfreq->transition_notifier_list.head = NULL;
+
+	device_initialize(&devfreq->dev);
+
+	err = dev_set_name(&devfreq->dev, "%s", dev_name(dev));
 	if (err) {
 		mutex_unlock(&devfreq->lock);
 		put_device(&devfreq->dev);
 		goto err_out;
 	}
 
-	devfreq->trans_table =
-		devm_kzalloc(&devfreq->dev,
-			     array3_size(sizeof(unsigned int),
-					 devfreq->profile->max_state,
-					 devfreq->profile->max_state),
-			     GFP_KERNEL);
-	devfreq->time_in_state = devm_kcalloc(&devfreq->dev,
-						devfreq->profile->max_state,
-						sizeof(unsigned long),
-						GFP_KERNEL);
-	devfreq->last_stat_updated = jiffies;
-
-	srcu_init_notifier_head(&devfreq->transition_notifier_list);
-
 	mutex_unlock(&devfreq->lock);
+
+	err = device_add(&devfreq->dev);
+	if (err) {
+		put_device(&devfreq->dev);
+		goto err_out;
+	}
 
 	mutex_lock(&devfreq_list_lock);
 
@@ -728,20 +771,35 @@ struct devfreq *devfreq_add_device(struct device *dev,
 		goto err_init;
 	}
 
+	mutex_lock(&devfreq->event_lock);
+	mutex_lock(&devfreq->lock);
+
+	if (devfreq->removing || devfreq->governor) {
+		err = -EBUSY;
+		mutex_unlock(&devfreq->lock);
+		mutex_unlock(&devfreq->event_lock);
+		goto err_init;
+	}
+
 	devfreq->governor = governor;
-	err = devfreq->governor->event_handler(devfreq, DEVFREQ_GOV_START,
-						NULL);
+	devfreq->governor_data_detached = false;
+	mutex_unlock(&devfreq->lock);
+
+	err = governor->event_handler(devfreq, DEVFREQ_GOV_START,
+				      NULL);
 	if (err) {
 		dev_err(dev, "%s: Unable to start governor for the device\n",
 			__func__);
 		mutex_lock(&devfreq->lock);
 		devfreq->governor = NULL;
 		mutex_unlock(&devfreq->lock);
+		mutex_unlock(&devfreq->event_lock);
 		goto err_init;
 	}
 
 	list_add(&devfreq->node, &devfreq_list);
 
+	mutex_unlock(&devfreq->event_lock);
 	mutex_unlock(&devfreq_list_lock);
 
 	return devfreq;
@@ -752,8 +810,13 @@ err_init:
 	devfreq_remove_device(devfreq);
 	devfreq = NULL;
 err_dev:
-	if (devfreq)
+	if (devfreq) {
+		kfree(devfreq->trans_table);
+		kfree(devfreq->time_in_state);
+		mutex_destroy(&devfreq->event_lock);
+		mutex_destroy(&devfreq->lock);
 		kfree(devfreq);
+	}
 err_out:
 	return ERR_PTR(err);
 }
@@ -982,7 +1045,8 @@ int devfreq_add_governor(struct devfreq_governor *governor)
 	struct devfreq *devfreq;
 	int err = 0;
 
-	if (!governor) {
+	if (!governor || !governor->get_target_freq ||
+	    !governor->event_handler || !governor->name[0]) {
 		pr_err("%s: Invalid parameters.\n", __func__);
 		return -EINVAL;
 	}
@@ -1012,6 +1076,7 @@ int devfreq_add_governor(struct devfreq_governor *governor)
 
 		mutex_lock(&devfreq->lock);
 		devfreq->governor = governor;
+		devfreq->governor_data_detached = false;
 		mutex_unlock(&devfreq->lock);
 
 		ret = governor->event_handler(devfreq,
@@ -1163,6 +1228,7 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&df->lock);
 	prev_gov = df->governor;
 	df->governor = governor;
+	df->governor_data_detached = false;
 	mutex_unlock(&df->lock);
 	strlcpy(df->governor_name, governor->name, DEVFREQ_NAME_LEN);
 	ret = df->governor->event_handler(df, DEVFREQ_GOV_START, NULL);
@@ -1171,6 +1237,7 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 			 __func__, df->governor->name, ret);
 		mutex_lock(&df->lock);
 		df->governor = prev_gov;
+		df->governor_data_detached = false;
 		mutex_unlock(&df->lock);
 
 		if (prev_gov) {
@@ -1227,6 +1294,8 @@ static ssize_t available_governors_show(struct device *d,
 		struct devfreq_governor *governor;
 
 		list_for_each_entry(governor, &devfreq_governor_list, node) {
+			if (count >= PAGE_SIZE - 2)
+				break;
 			if (governor->immutable)
 				continue;
 			count += scnprintf(&buf[count], (PAGE_SIZE - count - 2),
@@ -1270,7 +1339,14 @@ static DEVICE_ATTR_RO(target_freq);
 static ssize_t polling_interval_show(struct device *dev,
 				     struct device_attribute *attr, char *buf)
 {
-	return sprintf(buf, "%d\n", to_devfreq(dev)->profile->polling_ms);
+	struct devfreq *df = to_devfreq(dev);
+	unsigned int interval;
+
+	mutex_lock(&df->lock);
+	interval = df->profile->polling_ms;
+	mutex_unlock(&df->lock);
+
+	return sprintf(buf, "%u\n", interval);
 }
 
 static ssize_t polling_interval_store(struct device *dev,
@@ -1281,12 +1357,14 @@ static ssize_t polling_interval_store(struct device *dev,
 	unsigned int value;
 	int ret;
 
-	ret = sscanf(buf, "%u", &value);
-	if (ret != 1)
-		return -EINVAL;
+	ret = kstrtouint(buf, 10, &value);
+	if (ret)
+		return ret;
 
 	mutex_lock(&df->event_lock);
-	if (!df->governor) {
+	if (df->removing) {
+		ret = -ENODEV;
+	} else if (!df->governor) {
 		ret = -EINVAL;
 	} else {
 		ret = df->governor->event_handler(
@@ -1304,15 +1382,20 @@ static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
 	struct devfreq *df = to_devfreq(dev);
-	unsigned long value;
+	unsigned long value, previous;
 	int ret;
 
-	ret = sscanf(buf, "%lu", &value);
-	if (ret != 1)
-		return -EINVAL;
+	ret = kstrtoul(buf, 10, &value);
+	if (ret)
+		return ret;
 
 	mutex_lock(&df->event_lock);
 	mutex_lock(&df->lock);
+
+	if (df->removing) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	if (value) {
 		if (value > df->max_freq) {
@@ -1329,8 +1412,21 @@ static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 			value = freq_table[df->profile->max_state - 1];
 	}
 
+	/* Validate both explicit values and default resets. */
+	if (value > df->max_freq) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	previous = df->min_freq;
 	df->min_freq = value;
-	update_devfreq(df);
+
+	ret = update_devfreq(df);
+	if (ret) {
+		df->min_freq = previous;
+		goto unlock;
+	}
+
 	ret = count;
 unlock:
 	mutex_unlock(&df->lock);
@@ -1343,22 +1439,33 @@ static ssize_t min_freq_show(struct device *dev, struct device_attribute *attr,
 {
 	struct devfreq *df = to_devfreq(dev);
 
-	return sprintf(buf, "%lu\n", MAX(df->scaling_min_freq, df->min_freq));
+	unsigned long freq;
+
+	mutex_lock(&df->lock);
+	freq = MAX(df->scaling_min_freq, df->min_freq);
+	mutex_unlock(&df->lock);
+
+	return sprintf(buf, "%lu\n", freq);
 }
 
 static ssize_t max_freq_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
 	struct devfreq *df = to_devfreq(dev);
-	unsigned long value;
+	unsigned long value, previous;
 	int ret;
 
-	ret = sscanf(buf, "%lu", &value);
-	if (ret != 1)
-		return -EINVAL;
+	ret = kstrtoul(buf, 10, &value);
+	if (ret)
+		return ret;
 
 	mutex_lock(&df->event_lock);
 	mutex_lock(&df->lock);
+
+	if (df->removing) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	if (value) {
 		if (value < df->min_freq) {
@@ -1375,8 +1482,21 @@ static ssize_t max_freq_store(struct device *dev, struct device_attribute *attr,
 			value = freq_table[0];
 	}
 
+	/* Validate both explicit values and default resets. */
+	if (value < df->min_freq) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	previous = df->max_freq;
 	df->max_freq = value;
-	update_devfreq(df);
+
+	ret = update_devfreq(df);
+	if (ret) {
+		df->max_freq = previous;
+		goto unlock;
+	}
+
 	ret = count;
 unlock:
 	mutex_unlock(&df->lock);
@@ -1390,7 +1510,13 @@ static ssize_t max_freq_show(struct device *dev, struct device_attribute *attr,
 {
 	struct devfreq *df = to_devfreq(dev);
 
-	return sprintf(buf, "%lu\n", MIN(df->scaling_max_freq, df->max_freq));
+	unsigned long freq;
+
+	mutex_lock(&df->lock);
+	freq = MIN(df->scaling_max_freq, df->max_freq);
+	mutex_unlock(&df->lock);
+
+	return sprintf(buf, "%lu\n", freq);
 }
 static DEVICE_ATTR_RW(max_freq);
 
@@ -1404,7 +1530,8 @@ static ssize_t available_frequencies_show(struct device *d,
 
 	mutex_lock(&df->lock);
 
-	for (i = 0; i < df->profile->max_state; i++)
+	for (i = 0; i < df->profile->max_state &&
+	     count < PAGE_SIZE - 2; i++)
 		count += scnprintf(&buf[count], (PAGE_SIZE - count - 2),
 				"%lu ", df->profile->freq_table[i]);
 
@@ -1437,17 +1564,15 @@ static ssize_t trans_stat_show(struct device *dev,
 		mutex_unlock(&devfreq->lock);
 		return 0;
 	}
-	mutex_unlock(&devfreq->lock);
-
 	len = scnprintf(buf, PAGE_SIZE, "     From  :   To\n");
 	len += scnprintf(buf + len, PAGE_SIZE - len, "           :");
-	for (i = 0; i < max_state; i++)
+	for (i = 0; i < max_state && len < PAGE_SIZE - 1; i++)
 		len += scnprintf(buf + len, PAGE_SIZE - len, "%10lu",
 				devfreq->profile->freq_table[i]);
 
 	len += scnprintf(buf + len, PAGE_SIZE - len, "   time(ms)\n");
 
-	for (i = 0; i < max_state; i++) {
+	for (i = 0; i < max_state && len < PAGE_SIZE - 1; i++) {
 		if (devfreq->profile->freq_table[i]
 					== devfreq->previous_freq) {
 			len += scnprintf(buf + len, PAGE_SIZE - len, "*");
@@ -1456,15 +1581,16 @@ static ssize_t trans_stat_show(struct device *dev,
 		}
 		len += scnprintf(buf + len, PAGE_SIZE - len, "%10lu:",
 				devfreq->profile->freq_table[i]);
-		for (j = 0; j < max_state; j++)
+		for (j = 0; j < max_state && len < PAGE_SIZE - 1; j++)
 			len += scnprintf(buf + len, PAGE_SIZE - len, "%10u",
-				devfreq->trans_table[(i * max_state) + j]);
+				devfreq->trans_table[((size_t)i * max_state) + j]);
 		len += scnprintf(buf + len, PAGE_SIZE - len, "%10u\n",
 			jiffies_to_msecs(devfreq->time_in_state[i]));
 	}
 
 	len += scnprintf(buf + len, PAGE_SIZE - len, "Total transition : %u\n",
 					devfreq->total_trans);
+	mutex_unlock(&devfreq->lock);
 	return len;
 }
 static DEVICE_ATTR_RO(trans_stat);

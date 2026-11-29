@@ -18,6 +18,7 @@
 #include "governor.h"
 
 struct userspace_data {
+	void *orig_data;
 	unsigned long user_frequency;
 	bool valid;
 };
@@ -25,6 +26,9 @@ struct userspace_data {
 static int devfreq_userspace_func(struct devfreq *df, unsigned long *freq)
 {
 	struct userspace_data *data = df->data;
+
+	if (!data)
+		return -ENODEV;
 
 	if (data->valid) {
 		unsigned long adjusted_freq = data->user_frequency;
@@ -48,17 +52,31 @@ static ssize_t store_freq(struct device *dev, struct device_attribute *attr,
 	struct devfreq *devfreq = to_devfreq(dev);
 	struct userspace_data *data;
 	unsigned long wanted;
-	int err = 0;
+	struct userspace_data previous;
+	int err;
+
+	err = kstrtoul(buf, 10, &wanted);
+	if (err)
+		return err;
 
 	mutex_lock(&devfreq->lock);
 	data = devfreq->data;
 
-	sscanf(buf, "%lu", &wanted);
+	if (!data || devfreq->governor_data_detached) {
+		err = -ENODEV;
+		goto unlock;
+	}
+
+	previous = *data;
 	data->user_frequency = wanted;
 	data->valid = true;
 	err = update_devfreq(devfreq);
-	if (err == 0)
+	if (err)
+		*data = previous;
+	else
 		err = count;
+
+unlock:
 	mutex_unlock(&devfreq->lock);
 	return err;
 }
@@ -73,7 +91,9 @@ static ssize_t show_freq(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&devfreq->lock);
 	data = devfreq->data;
 
-	if (data->valid)
+	if (!data || devfreq->governor_data_detached)
+		err = -ENODEV;
+	else if (data->valid)
 		err = sprintf(buf, "%lu\n", data->user_frequency);
 	else
 		err = sprintf(buf, "undefined\n");
@@ -93,24 +113,36 @@ static const struct attribute_group dev_attr_group = {
 
 static int userspace_init(struct devfreq *devfreq)
 {
-	int err = 0;
-	struct userspace_data *data = kzalloc(sizeof(struct userspace_data),
-					      GFP_KERNEL);
+	int err;
+	struct userspace_data *data;
 
-	if (!data) {
-		err = -ENOMEM;
-		goto out;
-	}
-	data->valid = false;
+	data = kzalloc(sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+
+	mutex_lock(&devfreq->lock);
+	data->orig_data = devfreq->data;
 	devfreq->data = data;
+	devfreq->governor_data_detached = false;
+	mutex_unlock(&devfreq->lock);
 
-	err = sysfs_create_group(&devfreq->dev.kobj, &dev_attr_group);
-out:
+	err = sysfs_create_group(&devfreq->dev.kobj,
+				 &dev_attr_group);
+	if (err) {
+		mutex_lock(&devfreq->lock);
+		devfreq->governor_data_detached = true;
+		devfreq->data = data->orig_data;
+		mutex_unlock(&devfreq->lock);
+		kfree(data);
+	}
+
 	return err;
 }
 
 static void userspace_exit(struct devfreq *devfreq)
 {
+	struct userspace_data *data;
+
 	/*
 	 * Remove the sysfs entry, unless this is being called after
 	 * device_del(), which should have done this already via kobject_del().
@@ -118,8 +150,14 @@ static void userspace_exit(struct devfreq *devfreq)
 	if (devfreq->dev.kobj.sd)
 		sysfs_remove_group(&devfreq->dev.kobj, &dev_attr_group);
 
-	kfree(devfreq->data);
-	devfreq->data = NULL;
+	mutex_lock(&devfreq->lock);
+	devfreq->governor_data_detached = true;
+	data = devfreq->data;
+	if (data)
+		devfreq->data = data->orig_data;
+	mutex_unlock(&devfreq->lock);
+
+	kfree(data);
 }
 
 static int devfreq_userspace_handler(struct devfreq *devfreq,

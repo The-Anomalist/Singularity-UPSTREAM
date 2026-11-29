@@ -174,6 +174,16 @@ static void init_srcu_struct_nodes(struct srcu_struct *sp, bool is_static)
  */
 static int init_srcu_struct_fields(struct srcu_struct *sp, bool is_static)
 {
+	/*
+	 * Allocate and validate per-CPU storage before initializing
+	 * SRCU nodes or publishing the initialized state.
+	 */
+	if (!is_static)
+		sp->sda = alloc_percpu(struct srcu_data);
+
+	if (!sp->sda)
+		return -ENOMEM;
+
 	mutex_init(&sp->srcu_cb_mutex);
 	mutex_init(&sp->srcu_gp_mutex);
 	sp->srcu_idx = 0;
@@ -182,13 +192,11 @@ static int init_srcu_struct_fields(struct srcu_struct *sp, bool is_static)
 	mutex_init(&sp->srcu_barrier_mutex);
 	atomic_set(&sp->srcu_barrier_cpu_cnt, 0);
 	INIT_DELAYED_WORK(&sp->work, process_srcu);
-	if (!is_static)
-		sp->sda = alloc_percpu(struct srcu_data);
 	init_srcu_struct_nodes(sp, is_static);
 	sp->srcu_gp_seq_needed_exp = 0;
 	sp->srcu_last_gp_end = ktime_get_mono_fast_ns();
 	smp_store_release(&sp->srcu_gp_seq_needed, 0); /* Init done. */
-	return sp->sda ? 0 : -ENOMEM;
+	return 0;
 }
 
 #ifdef CONFIG_DEBUG_LOCK_ALLOC

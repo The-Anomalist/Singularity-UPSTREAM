@@ -833,9 +833,12 @@ static int gov_start(struct devfreq *df)
 	else
 		node->dev_ab = stat.private_data;
 
-	hw->df = df;
+	mutex_lock(&df->lock);
 	node->orig_data = df->data;
 	df->data = node;
+	df->governor_data_detached = false;
+	hw->df = df;
+	mutex_unlock(&df->lock);
 
 	ret = start_monitor(df, true);
 	if (ret)
@@ -850,10 +853,13 @@ static int gov_start(struct devfreq *df)
 err_sysfs:
 	stop_monitor(df, true);
 err_start:
+	mutex_lock(&df->lock);
+	df->governor_data_detached = true;
 	df->data = node->orig_data;
 	node->orig_data = NULL;
 	hw->df = NULL;
 	node->dev_ab = NULL;
+	mutex_unlock(&df->lock);
 	return ret;
 }
 
@@ -864,6 +870,9 @@ static void gov_stop(struct devfreq *df)
 
 	sysfs_remove_group(&df->dev.kobj, node->attr_grp);
 	stop_monitor(df, true);
+
+	mutex_lock(&df->lock);
+	df->governor_data_detached = true;
 	df->data = node->orig_data;
 	node->orig_data = NULL;
 	hw->df = NULL;
@@ -876,6 +885,7 @@ static void gov_stop(struct devfreq *df)
 	if (node->dev_ab)
 		*node->dev_ab = 0;
 	node->dev_ab = NULL;
+	mutex_unlock(&df->lock);
 }
 
 static int gov_suspend(struct devfreq *df)

@@ -5062,7 +5062,14 @@ int clk_notifier_register(struct clk *clk, struct notifier_block *nb)
 		goto out;
 
 	cn->clk = clk;
-	srcu_init_notifier_head(&cn->notifier_head);
+	mutex_init(&cn->notifier_head.mutex);
+	ret = init_srcu_struct(&cn->notifier_head.srcu);
+	if (ret) {
+		mutex_destroy(&cn->notifier_head.mutex);
+		kfree(cn);
+		goto out;
+	}
+	cn->notifier_head.head = NULL;
 
 	list_add(&cn->node, &clk_notifier_list);
 
@@ -5073,6 +5080,7 @@ found:
 		clk->core->notifier_count++;
 	} else if (!cn->notifier_head.head) {
 		srcu_cleanup_notifier_head(&cn->notifier_head);
+		mutex_destroy(&cn->notifier_head.mutex);
 		list_del(&cn->node);
 		kfree(cn);
 	}
@@ -5118,6 +5126,7 @@ int clk_notifier_unregister(struct clk *clk, struct notifier_block *nb)
 			/* XXX the notifier code should handle this better */
 			if (!cn->notifier_head.head) {
 				srcu_cleanup_notifier_head(&cn->notifier_head);
+				mutex_destroy(&cn->notifier_head.mutex);
 				list_del(&cn->node);
 				kfree(cn);
 			}
