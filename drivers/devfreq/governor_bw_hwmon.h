@@ -14,6 +14,8 @@
  * @start_hwmon:		Start the HW monitoring of the dev BW
  * @stop_hwmon:			Stop the HW monitoring of dev BW
  * @set_thres:			Set the count threshold to generate an IRQ
+ * @irq_pending:		Check and capture pending IRQ status under
+ *				the governor sampling lock. Must not sleep.
  * @get_bytes_and_clear:	Get the bytes transferred since the last call
  *				and reset the counter to start over.
  * @set_throttle_adj:		Set throttle adjust field to the given value
@@ -42,6 +44,7 @@ struct bw_hwmon {
 	unsigned long (*set_thres)(struct bw_hwmon *hw, unsigned long bytes);
 	unsigned long (*set_hw_events)(struct bw_hwmon *hw,
 					unsigned int sample_ms);
+	bool (*irq_pending)(struct bw_hwmon *hw);
 	unsigned long (*get_bytes_and_clear)(struct bw_hwmon *hw);
 	int (*set_throttle_adj)(struct bw_hwmon *hw, uint adj);
 	u32 (*get_throttle_adj)(struct bw_hwmon *hw);
@@ -53,6 +56,8 @@ struct bw_hwmon {
 	unsigned long undo_over_req_mbps;
 	unsigned long down_wake_mbps;
 	unsigned int down_cnt;
+	unsigned int sample_ms;
+	unsigned int programmed_sample_ms;
 
 	struct devfreq *df;
 };

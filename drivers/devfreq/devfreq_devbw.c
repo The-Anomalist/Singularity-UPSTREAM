@@ -107,6 +107,7 @@ struct dev_data {
 	u32 polling_ms;
 	long gov_ab;
 	bool freeze_bw_blocked;
+	bool legacy_vote_valid;
 	unsigned long icc_votes;
 	unsigned long msm_bus_votes;
 	struct opp_table *supported_hw;
@@ -155,22 +156,10 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 		return -EINVAL;
 	}
 
-	if (!d->use_icc && d->cur_ib == new_ib && d->cur_ab == new_ab)
+	if (!d->use_icc && d->legacy_vote_valid &&
+	    d->cur_ib == new_ib && d->cur_ab == new_ab)
 		return 0;
 
-	/*
-	 * During suspend prepare/freezer, keep the last programmed vote and block
-	 * vote churn from active governors/workqueues until PM has quiesced.
-	 */
-	if (unlikely(devbw_suspend_in_progress())) {
-		if (!d->freeze_bw_blocked)
-			dev_info_ratelimited(dev,
-				"suspend-prep active, deferring devbw vote updates\n");
-		d->freeze_bw_blocked = true;
-		return 0;
-	}
-
-	d->freeze_bw_blocked = false;
 
 	if (d->use_icc) {
 		u32 avg_bw, peak_bw;
@@ -322,17 +311,21 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 
 	i = (d->cur_idx + 1) % DBL_BUF;
 
-	d->bw_levels[i].vectors[0].ib = new_ib * MBYTE;
-	d->bw_levels[i].vectors[0].ab = new_ab / d->num_paths * MBYTE;
-	d->bw_levels[i].vectors[1].ib = new_ib * MBYTE;
-	d->bw_levels[i].vectors[1].ab = new_ab / d->num_paths * MBYTE;
+	d->bw_levels[i].vectors[0].ib = (u64)new_ib * MBYTE;
+	d->bw_levels[i].vectors[0].ab =
+		div_u64((u64)new_ab * MBYTE, d->num_paths);
+	d->bw_levels[i].vectors[1].ib = (u64)new_ib * MBYTE;
+	d->bw_levels[i].vectors[1].ab =
+		div_u64((u64)new_ab * MBYTE, d->num_paths);
 
 	dev_dbg(dev, "BW MBps: AB: %d IB: %d\n", new_ab, new_ib);
 
+	d->legacy_vote_valid = false;
 	ret = msm_bus_scale_client_update_request(d->bus_client, i);
 	if (ret) {
 		dev_err(dev, "bandwidth request failed (%d)\n", ret);
 	} else {
+		d->legacy_vote_valid = true;
 		d->cur_idx = i;
 		d->cur_ib = new_ib;
 		d->cur_ab = new_ab;
@@ -366,15 +359,40 @@ static int devbw_target(struct device *dev, unsigned long *freq, u32 flags)
 	 * animation/app-launch bursts responsive without inflating steady-state AB
 	 * votes after the device has already reached the requested corner.
 	 */
+	if (*freq > INT_MAX)
+		return -ERANGE;
+
 	gov_ab = d->gov_ab;
 	if (!gov_ab) {
 		gov_ab = *freq;
 		if (*freq > d->cur_ib)
-			gov_ab = mult_frac(*freq, 5, 4);
+			gov_ab = min_t(u64,
+				div_u64((u64)*freq * 5, 4), INT_MAX);
 	}
 
 	if (*freq > INT_MAX || gov_ab < 0 || gov_ab > INT_MAX)
 		return -ERANGE;
+
+	/*
+	 * Retain the accepted bandwidth request during freezer
+	 * preparation. Report that request rather than recording
+	 * an unapplied transition in the devfreq core.
+	 */
+	if (unlikely(devbw_suspend_in_progress())) {
+		if (!d->freeze_bw_blocked)
+			dev_info_ratelimited(dev,
+				"suspend-prep active, retaining devbw vote\n");
+		d->freeze_bw_blocked = true;
+
+		if ((d->use_icc && !d->icc_applied_valid) ||
+		    (!d->use_icc && !d->legacy_vote_valid))
+			return -EAGAIN;
+
+		*freq = d->cur_ib;
+		return 0;
+	}
+
+	d->freeze_bw_blocked = false;
 
 	return set_bw(dev, *freq, gov_ab);
 }

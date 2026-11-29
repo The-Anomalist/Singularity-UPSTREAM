@@ -92,6 +92,10 @@ struct bwmon_spec {
 };
 
 struct bwmon {
+	bool clocks_enabled;
+	bool icc_release_pending;
+	bool bus_release_pending;
+	bool irq_sampling_ready;
 	void __iomem *base;
 	void __iomem *global_base;
 	unsigned int mport;
@@ -127,13 +131,13 @@ static __always_inline void mon_enable(struct bwmon *m, enum mon_reg_type type)
 {
 	switch (type) {
 	case MON1:
-		writel_relaxed(ENABLE_MASK | m->throttle_adj, MON_EN(m));
+		writel_relaxed(ENABLE_MASK | READ_ONCE(m->throttle_adj), MON_EN(m));
 		break;
 	case MON2:
-		writel_relaxed(ENABLE_MASK | m->throttle_adj, MON2_EN(m));
+		writel_relaxed(ENABLE_MASK | READ_ONCE(m->throttle_adj), MON2_EN(m));
 		break;
 	case MON3:
-		writel_relaxed(ENABLE_MASK | m->throttle_adj, MON3_EN(m));
+		writel_relaxed(ENABLE_MASK | READ_ONCE(m->throttle_adj), MON3_EN(m));
 		break;
 	}
 }
@@ -142,13 +146,13 @@ static __always_inline void mon_disable(struct bwmon *m, enum mon_reg_type type)
 {
 	switch (type) {
 	case MON1:
-		writel_relaxed(m->throttle_adj, MON_EN(m));
+		writel_relaxed(READ_ONCE(m->throttle_adj), MON_EN(m));
 		break;
 	case MON2:
-		writel_relaxed(m->throttle_adj, MON2_EN(m));
+		writel_relaxed(READ_ONCE(m->throttle_adj), MON2_EN(m));
 		break;
 	case MON3:
-		writel_relaxed(m->throttle_adj, MON3_EN(m));
+		writel_relaxed(READ_ONCE(m->throttle_adj), MON3_EN(m));
 		break;
 	}
 	/*
@@ -398,7 +402,7 @@ static int mon_set_throttle_adj(struct bw_hwmon *hw, uint adj)
 		return -EINVAL;
 
 	adj = (adj & THROTTLE_MASK) << THROTTLE_SHIFT;
-	m->throttle_adj = adj;
+	WRITE_ONCE(m->throttle_adj, adj);
 
 	return 0;
 }
@@ -407,7 +411,7 @@ static u32 mon_get_throttle_adj(struct bw_hwmon *hw)
 {
 	struct bwmon *m = to_bwmon(hw);
 
-	return m->throttle_adj >> THROTTLE_SHIFT;
+	return READ_ONCE(m->throttle_adj) >> THROTTLE_SHIFT;
 }
 
 #define ZONE1_SHIFT	8
@@ -461,7 +465,14 @@ static u32 mbps_to_count(unsigned long mbps, unsigned int ms, u8 shift)
 	count = (u64)mbps * ms;
 
 	if (shift > MB_SHIFT) {
-		count >>= shift - MB_SHIFT;
+		u32 divisor = MSEC_PER_SEC << (shift - MB_SHIFT);
+		u32 remainder;
+
+		count = div_u64_rem(count, divisor, &remainder);
+		if (remainder)
+			count++;
+
+		return min_t(u64, count, U32_MAX);
 	} else {
 		if (count > (U64_MAX >> (MB_SHIFT - shift)))
 			return U32_MAX;
@@ -533,6 +544,7 @@ void mon_set_zones(struct bwmon *m, unsigned int sample_ms,
 {
 	mon_set_hw_sampling_window(m, sample_ms, type);
 	set_zone_thres(m, sample_ms, type);
+	m->hw.programmed_sample_ms = sample_ms;
 }
 
 static void mon_set_limit(struct bwmon *m, u32 count)
@@ -630,6 +642,9 @@ unsigned long mon_get_zone_stats(struct bwmon *m, enum mon_reg_type type)
 	unsigned long count = 0;
 
 	zone = get_zone(m, type);
+	if (unlikely(zone > 3))
+		return 0;
+
 	count = get_zone_count(m, zone, type);
 	count <<= m->count_shift;
 
@@ -764,16 +779,33 @@ set_hw_events3(struct bw_hwmon *hw, unsigned int sample_ms)
 	return __set_hw_events(hw, sample_ms, MON3);
 }
 
+static bool bwmon_irq_pending(struct bw_hwmon *hw)
+{
+	struct bwmon *m = to_bwmon(hw);
+
+	if (!smp_load_acquire(&m->irq_sampling_ready))
+		return false;
+
+	m->intr_status = mon_irq_status(m, m->spec->reg_type);
+
+	return m->intr_status != 0;
+}
+
 static irqreturn_t
 __bwmon_intr_handler(int irq, void *dev, enum mon_reg_type type)
 {
 	struct bwmon *m = dev;
+	int ret;
 
-	m->intr_status = mon_irq_status(m, type);
-	if (!m->intr_status)
+	if (!smp_load_acquire(&m->irq_sampling_ready))
 		return IRQ_NONE;
 
-	if (bw_hwmon_sample_end(&m->hw) > 0)
+	ret = bw_hwmon_sample_end(&m->hw);
+
+	if (ret < 0)
+		return IRQ_NONE;
+
+	if (ret > 0)
 		return IRQ_WAKE_THREAD;
 
 	return IRQ_HANDLED;
@@ -821,10 +853,51 @@ void mon_set_byte_count_filter(struct bwmon *m, enum mon_reg_type type)
 	}
 }
 
+/*
+ * Retain failed release state until the backend confirms success.
+ * Called from the serialized monitor lifecycle, never from IRQ context.
+ */
+static int mon_release_votes(struct bwmon *m)
+{
+	int ret = 0, rc;
+
+	if (m->icc_path) {
+		rc = icc_set_bw(m->icc_path, 0, 0);
+		m->icc_release_pending = rc != 0;
+		if (rc) {
+			dev_err_ratelimited(m->dev,
+				"ICC release failed: %d\n", rc);
+			ret = rc;
+		}
+	}
+
+	if (m->bus_client) {
+		rc = msm_bus_scale_update_bw(m->bus_client, 0, 0);
+		m->bus_release_pending = rc != 0;
+		if (rc) {
+			dev_err_ratelimited(m->dev,
+				"Legacy bus release failed: %d\n", rc);
+			if (!ret)
+				ret = rc;
+		}
+	}
+
+	return ret;
+}
+
 static __always_inline int mon_setup_enable(struct bwmon *m)
 {
 	int ret, cleanup_ret;
 	int i;
+
+	if (WARN_ON_ONCE(m->clocks_enabled))
+		return -EBUSY;
+
+	if (m->icc_release_pending || m->bus_release_pending) {
+		ret = mon_release_votes(m);
+		if (ret)
+			return ret;
+	}
 
 	if (m->icc_path) {
 		ret = icc_set_bw(m->icc_path, 1, 1);
@@ -833,8 +906,14 @@ static __always_inline int mon_setup_enable(struct bwmon *m)
 				"Failed voting ICC path %s with error %d%s\n",
 				m->icc_name ? m->icc_name : "<unnamed>", ret,
 				m->bus_client ? ", falling back to msm_bus" : "");
-			if (!m->bus_client)
+			if (!m->bus_client) {
+				cleanup_ret = mon_release_votes(m);
+				if (cleanup_ret)
+					dev_err_ratelimited(m->dev,
+						"ICC rollback failed: %d\n",
+						cleanup_ret);
 				return ret;
+			}
 		}
 	}
 
@@ -843,13 +922,11 @@ static __always_inline int mon_setup_enable(struct bwmon *m)
 		if (ret) {
 			dev_err(m->dev, "Failed voting bus %s with error %d\n",
 						m->bus_name, ret);
-			if (m->icc_path) {
-				cleanup_ret = icc_set_bw(m->icc_path, 0, 0);
-				if (cleanup_ret)
-					dev_err(m->dev,
-						"ICC rollback failed: %d\n",
-						cleanup_ret);
-			}
+			cleanup_ret = mon_release_votes(m);
+			if (cleanup_ret)
+				dev_err_ratelimited(m->dev,
+					"Vote rollback failed: %d\n",
+					cleanup_ret);
 			return ret;
 		}
 	}
@@ -862,24 +939,17 @@ static __always_inline int mon_setup_enable(struct bwmon *m)
 		}
 	}
 
+	m->clocks_enabled = true;
 	return 0;
 err:
 	for (i--; i >= 0; i--)
 		clk_disable_unprepare(m->clks[i]);
 
-	if (m->icc_path) {
-		cleanup_ret = icc_set_bw(m->icc_path, 0, 0);
-		if (cleanup_ret)
-			dev_err(m->dev, "ICC rollback failed: %d\n",
-				cleanup_ret);
-	}
+	cleanup_ret = mon_release_votes(m);
+	if (cleanup_ret)
+		dev_err_ratelimited(m->dev,
+			"Vote rollback failed: %d\n", cleanup_ret);
 
-	if (m->bus_client) {
-		cleanup_ret = msm_bus_scale_update_bw(m->bus_client, 0, 0);
-		if (cleanup_ret)
-			dev_err(m->dev, "Failed unvoting bus %s with error %d\n",
-						m->bus_name, cleanup_ret);
-	}
 	return ret;
 }
 
@@ -902,7 +972,9 @@ static __always_inline int __start_bw_hwmon(struct bw_hwmon *hw,
 	switch (type) {
 	case MON1:
 		handler = bwmon_intr_handler;
-		limit = mbps_to_bytes(mbps, hw->df->profile->polling_ms, 0);
+		limit = mbps_to_bytes(mbps, READ_ONCE(hw->sample_ms), 0);
+		if (m->spec->wrap_on_thres)
+			limit = max_t(u32, limit, 500000U);
 		break;
 	case MON2:
 		zone_actions = calc_zone_actions();
@@ -935,18 +1007,19 @@ static __always_inline int __start_bw_hwmon(struct bw_hwmon *hw,
 		mon_set_limit(m, limit);
 		break;
 	case MON2:
-		mon_set_zones(m, hw->df->profile->polling_ms, type);
+		mon_set_zones(m, READ_ONCE(hw->sample_ms), type);
 		/* Set the zone actions to increment appropriate counters */
 		writel_relaxed(zone_actions, MON2_ZONE_ACTIONS(m));
 		break;
 	case MON3:
-		mon_set_zones(m, hw->df->profile->polling_ms, type);
+		mon_set_zones(m, READ_ONCE(hw->sample_ms), type);
 		/* Set the zone actions to increment appropriate counters */
 		writel_relaxed(zone_actions, MON3_ZONE_ACTIONS(m));
 	}
 
 	mon_set_byte_count_filter(m, type);
 	mon_irq_clear(m, type);
+	smp_store_release(&m->irq_sampling_ready, true);
 	mon_irq_enable(m, type);
 	mon_enable(m, type);
 
@@ -970,30 +1043,18 @@ static int start_bw_hwmon3(struct bw_hwmon *hw, unsigned long mbps)
 
 static __always_inline int mon_setup_disable(struct bwmon *m)
 {
-	int i, ret = 0, rc;
+	int i;
 
-	for (i = m->nr_clks - 1; i >= 0; i--)
-		clk_disable_unprepare(m->clks[i]);
+	if (m->clocks_enabled) {
+		for (i = m->nr_clks - 1; i >= 0; i--)
+			clk_disable_unprepare(m->clks[i]);
 
-	if (m->icc_path) {
-		rc = icc_set_bw(m->icc_path, 0, 0);
-		if (rc) {
-			dev_err(m->dev, "ICC release failed: %d\n", rc);
-			ret = rc;
-		}
+		m->clocks_enabled = false;
 	}
 
-	if (m->bus_client) {
-		rc = msm_bus_scale_update_bw(m->bus_client, 0, 0);
-		if (rc) {
-			dev_err(m->dev,
-				"Failed unvoting bus %s with error %d\n",
-				m->bus_name, rc);
-			if (!ret)
-				ret = rc;
-		}
-	}
-	return ret;
+	m->sample_size_ms = 0;
+
+	return mon_release_votes(m);
 }
 
 static __always_inline
@@ -1002,6 +1063,7 @@ void __stop_bw_hwmon(struct bw_hwmon *hw, enum mon_reg_type type)
 	struct bwmon *m = to_bwmon(hw);
 	int ret = 0;
 
+	smp_store_release(&m->irq_sampling_ready, false);
 	mon_irq_disable(m, type);
 	free_irq(m->irq, m);
 	mon_disable(m, type);
@@ -1033,6 +1095,7 @@ int __suspend_bw_hwmon(struct bw_hwmon *hw, enum mon_reg_type type)
 	struct bwmon *m = to_bwmon(hw);
 	int ret = 0;
 
+	smp_store_release(&m->irq_sampling_ready, false);
 	mon_irq_disable(m, type);
 	free_irq(m->irq, m);
 	mon_disable(m, type);
@@ -1099,6 +1162,33 @@ int __resume_bw_hwmon(struct bw_hwmon *hw, enum mon_reg_type type)
 		return ret;
 	}
 
+	switch (type) {
+	case MON1: {
+		u32 limit = mbps_to_bytes(hw->up_wake_mbps,
+					 READ_ONCE(hw->sample_ms), 0);
+
+		if (m->spec->wrap_on_thres)
+			limit = max_t(u32, limit, 500000U);
+
+		mon_set_limit(m, limit);
+		break;
+	}
+	case MON2:
+		mon_set_zones(m, READ_ONCE(hw->sample_ms), type);
+		writel_relaxed(calc_zone_actions(),
+			       MON2_ZONE_ACTIONS(m));
+		break;
+	case MON3:
+		mon_set_zones(m, READ_ONCE(hw->sample_ms), type);
+		writel_relaxed(calc_zone_actions(),
+			       MON3_ZONE_ACTIONS(m));
+		break;
+	}
+
+	mon_set_byte_count_filter(m, type);
+	mon_irq_clear(m, type);
+
+	smp_store_release(&m->irq_sampling_ready, true);
 	mon_irq_enable(m, type);
 	mon_enable(m, type);
 
@@ -1172,6 +1262,11 @@ static const struct of_device_id bimc_bwmon_match_table[] = {
 	{ .compatible = "qcom,bimc-bwmon5", .data = &spec[4] },
 	{}
 };
+
+static void bimc_bwmon_put_target_node(void *data)
+{
+	of_node_put(data);
+}
 
 static int bimc_bwmon_driver_probe(struct platform_device *pdev)
 {
@@ -1275,6 +1370,11 @@ static int bimc_bwmon_driver_probe(struct platform_device *pdev)
 		dev_err(dev, "target dev not available\n");
 		return -EINVAL;
 	}
+
+	ret = devm_add_action_or_reset(dev,
+			bimc_bwmon_put_target_node, m->hw.of_node);
+	if (ret)
+		return ret;
 	if (m->spec->hw_sampling) {
 		ret = of_property_read_u32(dev->of_node, "qcom,hw-timer-hz",
 					   &m->hw_timer_hz);
@@ -1381,6 +1481,8 @@ static int bimc_bwmon_driver_probe(struct platform_device *pdev)
 		m->hw.set_throttle_adj = mon_set_throttle_adj;
 		m->hw.get_throttle_adj = mon_get_throttle_adj;
 	}
+
+	m->hw.irq_pending = bwmon_irq_pending;
 
 	ret = register_bw_hwmon(dev, &m->hw);
 	if (ret) {
