@@ -50,6 +50,9 @@ static int devfreq_qcom_fw_target(struct device *dev, unsigned long *freq,
 	struct dev_pm_opp *opp;
 	void __iomem *perf_base = d->perf_base;
 
+	if (!p->freq_table || !p->max_state)
+		return -EINVAL;
+
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (!IS_ERR(opp))
 		dev_pm_opp_put(opp);
@@ -127,13 +130,19 @@ static int devfreq_qcom_fw_get_cur_freq(struct device *dev,
 	struct devfreq_dev_profile *p = &d->dp;
 	unsigned int index;
 
+	if (!p->freq_table || !p->max_state)
+		return -EINVAL;
+
 	/* Voter */
 	if (!d->perf_base) {
 		index = READ_ONCE(d->index);
 	} else {
 		index = readl_relaxed(d->perf_base);
-		index = min(index, p->max_state - 1);
 	}
+
+	if (index >= p->max_state)
+		return -ERANGE;
+
 	*freq = p->freq_table[index];
 
 	return 0;
@@ -337,7 +346,7 @@ static int devfreq_qcom_copy_opp(struct device *src_dev, struct device *dst_dev)
 	for (i = 0, freq = 0; i < cnt; i++, freq++) {
 		opp = dev_pm_opp_find_freq_ceil(src_dev, &freq);
 		if (IS_ERR(opp)) {
-			ret = -EINVAL;
+			ret = PTR_ERR(opp);
 			break;
 		}
 		dev_pm_opp_put(opp);

@@ -41,6 +41,7 @@ struct icc_path {
          * votes even if the requested values did not change.
          */
         unsigned long resume_seq;
+	bool vote_valid;
 	/* Serializes the cached vote and the provider transaction. */
 	struct mutex lock;
         void *data;

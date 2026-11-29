@@ -90,6 +90,8 @@ struct dev_data {
 	int cur_idx;
 	int cur_ab;
 	int cur_ib;
+	u32 icc_path_avg[MAX_PATHS];
+	u32 icc_path_peak[MAX_PATHS];
 	u32 icc_applied_avg;
 	u32 icc_applied_peak;
 	bool icc_applied_valid;
@@ -107,6 +109,7 @@ struct dev_data {
 	bool freeze_bw_blocked;
 	unsigned long icc_votes;
 	unsigned long msm_bus_votes;
+	struct opp_table *supported_hw;
 	struct devfreq *df;
 	struct devfreq_dev_profile dp;
 };
@@ -140,7 +143,17 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 	struct dev_data *d = dev_get_drvdata(dev);
 	u64 kbps;
 	int i, ret;
-	bool deferred = false;
+
+	if (new_ib < 0 || new_ab < 0)
+		return -EINVAL;
+	if (d->use_icc) {
+		if (d->num_icc_paths <= 0 ||
+		    d->num_icc_paths > MAX_PATHS)
+			return -EINVAL;
+	} else if (d->num_paths <= 0 ||
+		   d->num_paths > MAX_PATHS) {
+		return -EINVAL;
+	}
 
 	if (!d->use_icc && d->cur_ib == new_ib && d->cur_ab == new_ab)
 		return 0;
@@ -161,6 +174,7 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 
 	if (d->use_icc) {
 		u32 avg_bw, peak_bw;
+		int j, rollback_ret;
 		bool display_active = atomic_read(&devbw_display_active);
 
 		/*
@@ -171,12 +185,12 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 		kbps = (u64)new_ib * MBYTE;
 		if (d->icc_share_peak)
 			kbps = div_u64(kbps, d->num_icc_paths);
-		peak_bw = div_u64(kbps, 1000ULL);
+		peak_bw = min_t(u64, div_u64(kbps, 1000ULL), U32_MAX);
 
 		kbps = (u64)new_ab * MBYTE;
 		if (d->icc_share_ab)
 			kbps = div_u64(kbps, d->num_icc_paths);
-		avg_bw = div_u64(kbps, 1000ULL);
+		avg_bw = min_t(u64, div_u64(kbps, 1000ULL), U32_MAX);
 
 		if (new_ib && !peak_bw)
 			peak_bw = 1;
@@ -248,50 +262,60 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 				    d->icc_share_peak);
 
 		/*
-		 * Compare the final vote: display policy and ramp headroom can
-		 * change even when the governor requests the same bandwidth.
+		 * Let the ICC core evaluate its own cache and resume
+		 * sequence. Commit consumer state only after every
+		 * path accepts the request.
 		 */
-		if (d->icc_applied_valid &&
-		    d->icc_applied_avg == avg_bw &&
-		    d->icc_applied_peak == peak_bw) {
-			d->cur_ib = new_ib;
-			d->cur_ab = new_ab;
-			return 0;
-		}
-
-		/* A partial update must never match the last complete transaction. */
 		d->icc_applied_valid = false;
+
 		for (i = 0; i < d->num_icc_paths; i++) {
-			ret = icc_set_bw(d->icc_paths[i], avg_bw, peak_bw);
-			if (ret == -EAGAIN) {
-				dev_dbg_ratelimited(dev,
-					"ICC bandwidth request deferred (-EAGAIN), continuing\n");
-				deferred = true;
+			ret = icc_set_bw(d->icc_paths[i],
+					 avg_bw, peak_bw);
+			if (!ret)
 				continue;
+
+			dev_err_ratelimited(dev,
+				"ICC transaction failed: path=%d err=%d\n",
+				i, ret);
+
+			/*
+			 * The provider handles rollback of the rejected
+			 * path. Restore previously accepted paths here.
+			 */
+			for (j = i - 1; j >= 0; j--) {
+				rollback_ret = icc_set_bw(
+					d->icc_paths[j],
+					d->icc_path_avg[j],
+					d->icc_path_peak[j]);
+
+				if (rollback_ret) {
+					/*
+					 * The rejected rollback leaves the
+					 * newer accepted request recorded.
+					 */
+					d->icc_path_avg[j] = avg_bw;
+					d->icc_path_peak[j] = peak_bw;
+
+					dev_err_ratelimited(dev,
+						"ICC rollback failed: path=%d err=%d\n",
+						j, rollback_ret);
+				}
 			}
-			if (ret) {
-				dev_err(dev, "ICC bandwidth request failed (%d)\n",
-					ret);
-				return ret;
-			}
+
+			return ret;
 		}
 
-		/*
-		 * Keep cur_* unchanged when a vote was deferred so the next
-		 * governor tick retries the exact same request instead of
-		 * treating it as already applied.
-		 */
-		if (!deferred) {
-			d->icc_applied_avg = avg_bw;
-			d->icc_applied_peak = peak_bw;
-			d->icc_applied_valid = true;
-			d->cur_ib = new_ib;
-			d->cur_ab = new_ab;
-			d->icc_votes++;
-			dev_dbg_ratelimited(dev,
-				"devbw runtime BW vote via ICC: freq=%d total_icc_votes=%lu\n",
-				new_ib, d->icc_votes);
+		for (i = 0; i < d->num_icc_paths; i++) {
+			d->icc_path_avg[i] = avg_bw;
+			d->icc_path_peak[i] = peak_bw;
 		}
+
+		d->icc_applied_avg = avg_bw;
+		d->icc_applied_peak = peak_bw;
+		d->icc_applied_valid = true;
+		d->cur_ib = new_ib;
+		d->cur_ab = new_ab;
+		d->icc_votes++;
 
 		return 0;
 	}
@@ -328,8 +352,9 @@ static int devbw_target(struct device *dev, unsigned long *freq, u32 flags)
 	long gov_ab;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
-	if (!IS_ERR(opp))
-		dev_pm_opp_put(opp);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
 
 	/*
 	 * Performance-style governors generally drive only IB (freq) while AB
@@ -347,6 +372,9 @@ static int devbw_target(struct device *dev, unsigned long *freq, u32 flags)
 		if (*freq > d->cur_ib)
 			gov_ab = mult_frac(*freq, 5, 4);
 	}
+
+	if (*freq > INT_MAX || gov_ab < 0 || gov_ab > INT_MAX)
+		return -ERANGE;
 
 	return set_bw(dev, *freq, gov_ab);
 }
@@ -421,6 +449,7 @@ int devfreq_add_devbw(struct device *dev)
 	const char *gov_name;
 	int ret, len, i, num_paths = 0, num_icc_paths;
 	struct opp_table *opp_table;
+	int ddr_type;
 	u32 version;
 
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
@@ -593,6 +622,8 @@ int devfreq_add_devbw(struct device *dev)
 
 use_msm_bus:
 	if (!d->use_icc && have_ports) {
+		if (len <= 0 || len % sizeof(ports[0]))
+			return -EINVAL;
 		len /= sizeof(ports[0]);
 		if (len % 2 || len > ARRAY_SIZE(ports)) {
 			dev_err(dev, "Unexpected number of ports\n");
@@ -638,23 +669,32 @@ use_msm_bus:
 	p->get_dev_status = devbw_get_dev_status;
 
 	if (of_device_is_compatible(dev->of_node, "qcom,devbw-ddr")) {
-		version = (1 << of_fdt_get_ddrtype());
+		ddr_type = of_fdt_get_ddrtype();
+		if (ddr_type < 0)
+			return ddr_type;
+		if (!ddr_type || ddr_type >= 32)
+			return -EINVAL;
+		version = BIT(ddr_type);
 		opp_table = dev_pm_opp_set_supported_hw(dev, &version, 1);
 		if (IS_ERR(opp_table)) {
 			dev_err(dev, "Failed to set supported hardware\n");
 			return PTR_ERR(opp_table);
 		}
+		d->supported_hw = opp_table;
 	}
 
 	ret = dev_pm_opp_of_add_table(dev);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "Couldn't parse OPP table:%d\n", ret);
+		goto err_supported_hw;
+	}
 
 	if (!d->use_icc) {
 		d->bus_client = msm_bus_scale_register_client(&d->bw_data);
 		if (!d->bus_client) {
 			dev_err(dev, "Unable to register bus client\n");
-			return -ENODEV;
+			ret = -ENODEV;
+			goto err_opp_table;
 		}
 	}
 
@@ -663,12 +703,26 @@ use_msm_bus:
 
 	d->df = devfreq_add_device(dev, p, gov_name, NULL);
 	if (IS_ERR(d->df)) {
-		if (!d->use_icc)
+		ret = PTR_ERR(d->df);
+		d->df = NULL;
+		if (!d->use_icc) {
 			msm_bus_scale_unregister_client(d->bus_client);
-		return PTR_ERR(d->df);
+			d->bus_client = 0;
+		}
+		goto err_opp_table;
 	}
 
 	return 0;
+
+err_opp_table:
+	dev_pm_opp_of_remove_table(dev);
+err_supported_hw:
+	if (d->supported_hw) {
+		dev_pm_opp_put_supported_hw(d->supported_hw);
+		d->supported_hw = NULL;
+	}
+	dev_set_drvdata(dev, NULL);
+	return ret;
 }
 
 int devfreq_remove_devbw(struct device *dev)
@@ -694,7 +748,15 @@ int devfreq_remove_devbw(struct device *dev)
 		}
 	} else {
 		msm_bus_scale_unregister_client(d->bus_client);
+		d->bus_client = 0;
 	}
+
+	dev_pm_opp_of_remove_table(dev);
+	if (d->supported_hw) {
+		dev_pm_opp_put_supported_hw(d->supported_hw);
+		d->supported_hw = NULL;
+	}
+	dev_set_drvdata(dev, NULL);
 
 	return 0;
 }

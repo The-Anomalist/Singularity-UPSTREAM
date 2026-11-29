@@ -19,6 +19,7 @@
 #include <linux/of_device.h>
 #include <linux/spinlock.h>
 #include <linux/log2.h>
+#include <linux/math64.h>
 #include <linux/sizes.h>
 #include <linux/clk.h>
 #include <linux/interconnect.h>
@@ -201,15 +202,17 @@ static __always_inline
 void mon_set_hw_sampling_window(struct bwmon *m, unsigned int sample_ms,
 				enum mon_reg_type type)
 {
-	u32 rate;
+	u64 rate;
 
 	if (unlikely(sample_ms != m->sample_size_ms)) {
-		rate = mult_frac(sample_ms, m->hw_timer_hz, MSEC_PER_SEC);
+		rate = div_u64((u64)sample_ms * m->hw_timer_hz,
+			       MSEC_PER_SEC);
+		rate = max_t(u64, rate, 1);
 		m->sample_size_ms = sample_ms;
 		if (unlikely(rate > SAMPLE_WIN_LIM)) {
+			pr_warn_ratelimited("Sample window %llu larger than hw limit: %u\n",
+					    rate, SAMPLE_WIN_LIM);
 			rate = SAMPLE_WIN_LIM;
-			pr_warn("Sample window %u larger than hw limit: %u\n",
-					rate, SAMPLE_WIN_LIM);
 		}
 		switch (type) {
 		case MON1:
@@ -230,7 +233,7 @@ static void mon_glb_irq_enable(struct bwmon *m)
 	u32 val;
 
 	val = readl_relaxed(GLB_INT_EN(m));
-	val |= 1 << m->mport;
+	val |= BIT(m->mport);
 	writel_relaxed(val, GLB_INT_EN(m));
 }
 
@@ -272,7 +275,7 @@ static void mon_glb_irq_disable(struct bwmon *m)
 	u32 val;
 
 	val = readl_relaxed(GLB_INT_EN(m));
-	val &= ~(1 << m->mport);
+	val &= ~(BIT(m->mport));
 	writel_relaxed(val, GLB_INT_EN(m));
 }
 
@@ -350,7 +353,7 @@ static void mon_glb_irq_clear(struct bwmon *m)
 	 * to be retriggered by the local interrupt still being high.
 	 */
 	mb();
-	writel_relaxed(1 << m->mport, GLB_INT_CLR(m));
+	writel_relaxed(BIT(m->mport), GLB_INT_CLR(m));
 	/*
 	 * Similarly, because the global registers are in a different
 	 * region than the local registers, we need to ensure any register
@@ -444,14 +447,31 @@ static u32 calc_zone_counts(struct bw_hwmon *hw)
 
 static u32 mbps_to_count(unsigned long mbps, unsigned int ms, u8 shift)
 {
-	mbps *= ms;
+	u64 count;
 
-	if (shift > MB_SHIFT)
-		mbps >>= shift - MB_SHIFT;
-	else
-		mbps <<= MB_SHIFT - shift;
+	if (!mbps || !ms)
+		return 0;
 
-	return DIV_ROUND_UP(mbps, MSEC_PER_SEC);
+	if (shift >= 32)
+		return U32_MAX;
+
+	if (mbps > div_u64(U64_MAX, ms))
+		return U32_MAX;
+
+	count = (u64)mbps * ms;
+
+	if (shift > MB_SHIFT) {
+		count >>= shift - MB_SHIFT;
+	} else {
+		if (count > (U64_MAX >> (MB_SHIFT - shift)))
+			return U32_MAX;
+		count <<= MB_SHIFT - shift;
+	}
+
+	count = div_u64(count, MSEC_PER_SEC) +
+		(count % MSEC_PER_SEC != 0);
+
+	return min_t(u64, count, U32_MAX);
 }
 
 /*
@@ -479,8 +499,8 @@ void set_zone_thres(struct bwmon *m, unsigned int sample_ms,
 		pr_warn("Zone thres larger than hw limit: hi:%u med:%u lo:%u\n",
 				hi, med, lo);
 		hi = min(hi, m->thres_lim);
-		med = min(med, hi - 1);
-		lo = min(lo, med-1);
+		med = min(med, hi ? hi - 1 : 0);
+		lo = min(lo, med ? med - 1 : 0);
 	}
 
 	switch (type) {
@@ -642,11 +662,27 @@ unsigned long mon_get_count(struct bwmon *m, enum mon_reg_type type)
 static unsigned int mbps_to_bytes(unsigned long mbps, unsigned int ms,
 				  unsigned int tolerance_percent)
 {
-	mbps *= (100 + tolerance_percent) * ms;
-	mbps /= 100;
-	mbps = DIV_ROUND_UP(mbps, MSEC_PER_SEC);
-	mbps *= SZ_1M;
-	return mbps;
+	u64 bytes, scale = 100ULL + tolerance_percent;
+
+	if (!mbps || !ms)
+		return 0;
+
+	if (mbps > div_u64(U64_MAX, ms))
+		return U32_MAX;
+
+	bytes = (u64)mbps * ms;
+
+	if (bytes > div64_u64(U64_MAX, scale))
+		return U32_MAX;
+
+	bytes = div_u64(bytes * scale, 100);
+	bytes = div_u64(bytes, MSEC_PER_SEC) +
+		(bytes % MSEC_PER_SEC != 0);
+
+	if (bytes > U32_MAX / SZ_1M)
+		return U32_MAX;
+
+	return bytes * SZ_1M;
 }
 
 static __always_inline
@@ -691,9 +727,9 @@ static unsigned long set_thres(struct bw_hwmon *hw, unsigned long bytes)
 	mon_irq_clear(m, MON1);
 
 	if (likely(!m->spec->wrap_on_thres))
-		limit = bytes;
+		limit = min_t(unsigned long, bytes, U32_MAX);
 	else
-		limit = max(bytes, 500000UL);
+		limit = clamp_t(unsigned long, bytes, 500000UL, U32_MAX);
 
 	mon_set_limit(m, limit);
 	mon_enable(m, MON1);
@@ -787,7 +823,7 @@ void mon_set_byte_count_filter(struct bwmon *m, enum mon_reg_type type)
 
 static __always_inline int mon_setup_enable(struct bwmon *m)
 {
-	int ret;
+	int ret, cleanup_ret;
 	int i;
 
 	if (m->icc_path) {
@@ -807,6 +843,13 @@ static __always_inline int mon_setup_enable(struct bwmon *m)
 		if (ret) {
 			dev_err(m->dev, "Failed voting bus %s with error %d\n",
 						m->bus_name, ret);
+			if (m->icc_path) {
+				cleanup_ret = icc_set_bw(m->icc_path, 0, 0);
+				if (cleanup_ret)
+					dev_err(m->dev,
+						"ICC rollback failed: %d\n",
+						cleanup_ret);
+			}
 			return ret;
 		}
 	}
@@ -824,17 +867,23 @@ err:
 	for (i--; i >= 0; i--)
 		clk_disable_unprepare(m->clks[i]);
 
-	if (m->icc_path)
-		icc_set_bw(m->icc_path, 0, 0);
+	if (m->icc_path) {
+		cleanup_ret = icc_set_bw(m->icc_path, 0, 0);
+		if (cleanup_ret)
+			dev_err(m->dev, "ICC rollback failed: %d\n",
+				cleanup_ret);
+	}
 
 	if (m->bus_client) {
-		ret = msm_bus_scale_update_bw(m->bus_client, 0, 0);
-		if (ret)
+		cleanup_ret = msm_bus_scale_update_bw(m->bus_client, 0, 0);
+		if (cleanup_ret)
 			dev_err(m->dev, "Failed unvoting bus %s with error %d\n",
-						m->bus_name, ret);
+						m->bus_name, cleanup_ret);
 	}
 	return ret;
 }
+
+static __always_inline int mon_setup_disable(struct bwmon *m);
 
 static __always_inline int __start_bw_hwmon(struct bw_hwmon *hw,
 		unsigned long mbps, enum mon_reg_type type)
@@ -865,18 +914,21 @@ static __always_inline int __start_bw_hwmon(struct bw_hwmon *hw,
 		break;
 	}
 
+	mon_irq_disable(m, type);
+	mon_disable(m, type);
+	mon_clear(m, false, type);
+	mon_irq_clear(m, type);
+	m->intr_status = 0;
+
 	ret = request_threaded_irq(m->irq, handler, bwmon_intr_thread,
 				  IRQF_ONESHOT | IRQF_SHARED,
 				  dev_name(m->dev), m);
 	if (ret) {
 		dev_err(m->dev, "Unable to register interrupt handler! (%d)\n",
 			ret);
+		mon_setup_disable(m);
 		return ret;
 	}
-
-	mon_disable(m, type);
-
-	mon_clear(m, false, type);
 
 	switch (type) {
 	case MON1:
@@ -918,19 +970,28 @@ static int start_bw_hwmon3(struct bw_hwmon *hw, unsigned long mbps)
 
 static __always_inline int mon_setup_disable(struct bwmon *m)
 {
-	int i, ret = 0;
+	int i, ret = 0, rc;
 
 	for (i = m->nr_clks - 1; i >= 0; i--)
 		clk_disable_unprepare(m->clks[i]);
 
-	if (m->icc_path)
-		icc_set_bw(m->icc_path, 0, 0);
+	if (m->icc_path) {
+		rc = icc_set_bw(m->icc_path, 0, 0);
+		if (rc) {
+			dev_err(m->dev, "ICC release failed: %d\n", rc);
+			ret = rc;
+		}
+	}
 
 	if (m->bus_client) {
-		ret = msm_bus_scale_update_bw(m->bus_client, 0, 0);
-		if (ret)
-			dev_err(m->dev, "Failed unvoting bus %s with error %d\n",
-						m->bus_name, ret);
+		rc = msm_bus_scale_update_bw(m->bus_client, 0, 0);
+		if (rc) {
+			dev_err(m->dev,
+				"Failed unvoting bus %s with error %d\n",
+				m->bus_name, rc);
+			if (!ret)
+				ret = rc;
+		}
 	}
 	return ret;
 }
@@ -1023,13 +1084,18 @@ int __resume_bw_hwmon(struct bw_hwmon *hw, enum mon_reg_type type)
 		break;
 	}
 
+	mon_irq_disable(m, type);
+	mon_disable(m, type);
 	mon_clear(m, false, type);
+	mon_irq_clear(m, type);
+	m->intr_status = 0;
 	ret = request_threaded_irq(m->irq, handler, bwmon_intr_thread,
 				  IRQF_ONESHOT | IRQF_SHARED,
 				  dev_name(m->dev), m);
 	if (ret) {
 		dev_err(m->dev, "Unable to register interrupt handler! (%d)\n",
 			ret);
+		mon_setup_disable(m);
 		return ret;
 	}
 
@@ -1157,13 +1223,15 @@ static int bimc_bwmon_driver_probe(struct platform_device *pdev)
 			dev_err(dev, "mport not found!\n");
 			return ret;
 		}
+		if (data >= 32)
+			return -EINVAL;
 		m->mport = data;
 	}
 
 	if (of_find_property(dev->of_node, "qcom,bwmon_clks", &len)) {
 		m->nr_clks = of_property_count_strings(dev->of_node,
 						"qcom,bwmon_clks");
-		if (!m->nr_clks) {
+		if (m->nr_clks <= 0) {
 			dev_err(dev, "Failed to get clock names\n");
 			return -EINVAL;
 		}
@@ -1210,15 +1278,20 @@ static int bimc_bwmon_driver_probe(struct platform_device *pdev)
 	if (m->spec->hw_sampling) {
 		ret = of_property_read_u32(dev->of_node, "qcom,hw-timer-hz",
 					   &m->hw_timer_hz);
-		if (ret) {
-			dev_err(dev, "HW sampling rate not specified!\n");
-			return ret;
+		if (ret || !m->hw_timer_hz) {
+			dev_err(dev, "Invalid HW sampling rate!\n");
+			return ret ? ret : -EINVAL;
 		}
 	}
 
 	if (of_property_read_u32(dev->of_node, "qcom,count-unit", &count_unit))
 		count_unit = SZ_1M;
+	if (!count_unit || !is_power_of_2(count_unit))
+		return -EINVAL;
+
 	m->count_shift = order_base_2(count_unit);
+	if (m->count_shift >= 32)
+		return -EINVAL;
 	m->thres_lim = THRES_LIM(m->count_shift);
 
 	if (of_find_property(dev->of_node, "interconnects", NULL)) {
@@ -1247,19 +1320,20 @@ static int bimc_bwmon_driver_probe(struct platform_device *pdev)
 	}
 
 	if (of_find_property(dev->of_node, "qcom,msm_bus", &len)) {
-		len /= sizeof(ports[0]);
-		if (len % 2 || len > ARRAY_SIZE(ports)) {
+		if (len != sizeof(ports)) {
 			dev_err(dev, "Unexpected number of ports\n");
 			return -EINVAL;
 		}
 		ret = of_property_read_u32_array(dev->of_node, "qcom,msm_bus",
-						 ports, len);
+						 ports, ARRAY_SIZE(ports));
 		if (ret) {
 			dev_err(dev, "error reading the src and dst for the bus\n");
 			return ret;
 		}
 		ret = of_property_read_string(dev->of_node,
 					"qcom,msm_bus_name", &m->bus_name);
+		if (ret)
+			return ret;
 		m->bus_client = msm_bus_scale_register(ports[0], ports[1],
 						(char *)m->bus_name, false);
 		if (IS_ERR_OR_NULL(m->bus_client)) {

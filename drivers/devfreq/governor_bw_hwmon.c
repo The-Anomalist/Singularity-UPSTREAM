@@ -62,6 +62,7 @@ struct hwmon_node {
 	ktime_t hist_max_ts;
 	bool sampled;
 	bool mon_started;
+	bool restoring_vote;
 	bool init_pending;
 	struct list_head list;
 	void *orig_data;
@@ -99,7 +100,7 @@ static ssize_t store_##name(struct device *dev,				\
 	struct hwmon_node *hw = df->data;				\
 	int ret;							\
 	unsigned int val;						\
-	ret = kstrtoint(buf, 10, &val);					\
+	ret = kstrtouint(buf, 10, &val);					\
 	if (ret)							\
 		return ret;						\
 	val = max(val, _min);						\
@@ -171,6 +172,9 @@ static DEVICE_ATTR(__attr, 0644, show_list_##__attr, store_list_##__attr)
 /* Returns MBps of read/writes for the sampling window. */
 static unsigned long bytes_to_mbps(unsigned long long bytes, unsigned int us)
 {
+	if (!us)
+		return 0;
+
 	bytes *= USEC_PER_SEC;
 	do_div(bytes, us);
 	bytes = DIV_ROUND_UP_ULL(bytes, SZ_1M);
@@ -179,10 +183,21 @@ static unsigned long bytes_to_mbps(unsigned long long bytes, unsigned int us)
 
 static unsigned int mbps_to_bytes(unsigned long mbps, unsigned int ms)
 {
-	mbps *= ms;
-	mbps = DIV_ROUND_UP(mbps, MSEC_PER_SEC);
-	mbps *= SZ_1M;
-	return mbps;
+	u64 bytes;
+
+	if (!ms || !mbps)
+		return 0;
+
+	if (mbps > U64_MAX / ms)
+		return UINT_MAX;
+
+	bytes = DIV_ROUND_UP_ULL((u64)mbps * ms,
+				 MSEC_PER_SEC);
+
+	if (bytes > UINT_MAX / SZ_1M)
+		return UINT_MAX;
+
+	return bytes * SZ_1M;
 }
 
 static int __bw_hwmon_sw_sample_end(struct bw_hwmon *hwmon)
@@ -199,6 +214,8 @@ static int __bw_hwmon_sw_sample_end(struct bw_hwmon *hwmon)
 
 	ts = ktime_get();
 	us = ktime_to_us(ktime_sub(ts, node->prev_ts));
+	if (!us)
+		return 0;
 
 	bytes = hwmon->get_bytes_and_clear(hwmon);
 	bytes += node->bytes;
@@ -311,7 +328,8 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 	unsigned long meas_mbps_zone;
 	unsigned long hist_lo_tol, hyst_lo_tol;
 	struct bw_hwmon *hw = node->hw;
-	unsigned int new_bw, io_percent = node->io_percent;
+	unsigned long new_bw;
+	unsigned int io_percent = node->io_percent;
 	ktime_t ts;
 	unsigned int ms = 0;
 
@@ -365,8 +383,9 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 	 * windows of low traffic.
 	 */
 	if (node->wake == UP_WAKE) {
-		req_mbps += ((meas_mbps - node->prev_req)
-				* node->up_scale) / 100;
+		if (meas_mbps > node->prev_req)
+			req_mbps += ((meas_mbps - node->prev_req)
+					* node->up_scale) / 100;
 		/*
 		 * However if the measured load is less than the historic
 		 * peak, but the over request is higher than the historic
@@ -484,10 +503,12 @@ static struct hwmon_node *find_hwmon_node(struct devfreq *df)
 
 	mutex_lock(&list_lock);
 	list_for_each_entry(node, &hwmon_list, list)
-		if (node->hw->dev == df->dev.parent ||
-		    node->hw->of_node == df->dev.parent->of_node ||
-		    (!node->hw->dev && !node->hw->of_node &&
-		     node->gov == df->governor)) {
+		if (node->gov == df->governor &&
+		    ((node->hw->dev &&
+		      node->hw->dev == df->dev.parent) ||
+		     (node->hw->of_node &&
+		      node->hw->of_node == df->dev.parent->of_node) ||
+		     (!node->hw->dev && !node->hw->of_node))) {
 			found = node;
 			break;
 		}
@@ -517,19 +538,22 @@ int update_bw_hwmon(struct bw_hwmon *hwmon)
 		return -EBUSY;
 	}
 	dev_dbg(df->dev.parent, "Got update request\n");
-	devfreq_monitor_stop(df);
 
 	mutex_lock(&df->lock);
+	if (df->dev_suspended || df->stop_polling) {
+		mutex_unlock(&df->lock);
+		mutex_unlock(&node->mon_lock);
+		return -EBUSY;
+	}
 	ret = update_devfreq(df);
 	if (ret)
 		dev_err(df->dev.parent,
 			"Unable to update freq on request!\n");
 	mutex_unlock(&df->lock);
 
-	devfreq_monitor_start(df);
 	mutex_unlock(&node->mon_lock);
 
-	return 0;
+	return ret;
 }
 
 static int start_monitor(struct devfreq *df, bool init)
@@ -567,12 +591,17 @@ static int start_monitor(struct devfreq *df, bool init)
 		return ret;
 	}
 
+	mutex_lock(&node->mon_lock);
+	mutex_lock(&df->lock);
+	node->mon_started = true;
+	node->restoring_vote = false;
+	mutex_unlock(&df->lock);
+	mutex_unlock(&node->mon_lock);
+
 	if (init)
 		devfreq_monitor_start(df);
 	else
 		devfreq_monitor_resume(df);
-
-	node->mon_started = true;
 
 	return 0;
 }
@@ -583,7 +612,10 @@ static void stop_monitor(struct devfreq *df, bool init)
 	struct bw_hwmon *hw = node->hw;
 
 	mutex_lock(&node->mon_lock);
+	mutex_lock(&df->lock);
 	node->mon_started = false;
+	node->restoring_vote = false;
+	mutex_unlock(&df->lock);
 	mutex_unlock(&node->mon_lock);
 
 	if (init) {
@@ -603,7 +635,7 @@ static int gov_start(struct devfreq *df)
 	struct device *dev = df->dev.parent;
 	struct hwmon_node *node;
 	struct bw_hwmon *hw;
-	struct devfreq_dev_status stat;
+	struct devfreq_dev_status stat = { 0 };
 
 	node = find_hwmon_node(df);
 	if (!node) {
@@ -682,11 +714,10 @@ static int gov_suspend(struct devfreq *df)
 	stop_monitor(df, false);
 
 	mutex_lock(&df->lock);
-	update_devfreq(df);
-	mutex_unlock(&df->lock);
-
 	node->resume_freq = resume_freq;
 	node->resume_ab = resume_ab;
+	update_devfreq(df);
+	mutex_unlock(&df->lock);
 
 	return 0;
 }
@@ -694,18 +725,42 @@ static int gov_suspend(struct devfreq *df)
 static int gov_resume(struct devfreq *df)
 {
 	struct hwmon_node *node = df->data;
+	int ret;
 
 	if (!node->hw->resume_hwmon)
 		return -EPERM;
 
 	mutex_lock(&df->lock);
-	update_devfreq(df);
+	node->restoring_vote = true;
+	ret = update_devfreq(df);
+	node->restoring_vote = false;
 	mutex_unlock(&df->lock);
 
+	if (ret)
+		return ret;
+
+	ret = start_monitor(df, false);
+	if (ret) {
+		int rollback_ret;
+
+		mutex_lock(&df->lock);
+		node->restoring_vote = false;
+		rollback_ret = update_devfreq(df);
+		mutex_unlock(&df->lock);
+
+		if (rollback_ret)
+			dev_err(df->dev.parent,
+				"Resume bandwidth rollback failed: %d\n",
+				rollback_ret);
+		return ret;
+	}
+
+	mutex_lock(&df->lock);
 	node->resume_freq = 0;
 	node->resume_ab = 0;
+	mutex_unlock(&df->lock);
 
-	return start_monitor(df, false);
+	return 0;
 }
 
 static int devfreq_bw_hwmon_get_freq(struct devfreq *df,
@@ -718,9 +773,10 @@ static int devfreq_bw_hwmon_get_freq(struct devfreq *df,
 
 	/* Suspend/resume sequence */
 	if (!node->mon_started || df->dev_suspended) {
-		*freq = node->resume_freq;
+		*freq = node->restoring_vote ? node->resume_freq : 0;
 		if (node->dev_ab)
-			*node->dev_ab = node->resume_ab;
+			*node->dev_ab = node->restoring_vote ?
+				node->resume_ab : 0;
 		return 0;
 	}
 	if (node->dev_ab)
@@ -779,7 +835,7 @@ static ssize_t sample_ms_store(struct device *dev,
 	int ret;
 	unsigned int val;
 
-	ret = kstrtoint(buf, 10, &val);
+	ret = kstrtouint(buf, 10, &val);
 	if (ret)
 		return ret;
 
@@ -849,7 +905,6 @@ static int devfreq_bw_hwmon_ev_handler(struct devfreq *df,
 	int ret = 0;
 	unsigned int sample_ms;
 	struct hwmon_node *node;
-	struct bw_hwmon *hw;
 
 	mutex_lock(&state_lock);
 
@@ -884,32 +939,8 @@ static int devfreq_bw_hwmon_ev_handler(struct devfreq *df,
 
 		sample_ms = max(MIN_MS, sample_ms);
 		sample_ms = min(MAX_MS, sample_ms);
-		/*
-		 * Suspend/resume the HW monitor around the interval update
-		 * to prevent the HW monitor IRQ from trying to change
-		 * stop/start the delayed workqueue while the interval update
-		 * is happening.
-		 */
-		hw = node->hw;
-
-		if (!node->mon_started || df->dev_suspended) {
-			devfreq_interval_update(df, &sample_ms);
-			break;
-		}
 		mutex_lock(&node->mon_lock);
-		node->mon_started = false;
-		mutex_unlock(&node->mon_lock);
-
-		hw->suspend_hwmon(hw);
 		devfreq_interval_update(df, &sample_ms);
-		ret = hw->resume_hwmon(hw);
-		if (ret) {
-			dev_err(df->dev.parent,
-				"Unable to resume HW monitor (%d)\n", ret);
-			goto out;
-		}
-		mutex_lock(&node->mon_lock);
-		node->mon_started = true;
 		mutex_unlock(&node->mon_lock);
 		break;
 

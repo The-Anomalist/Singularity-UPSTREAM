@@ -336,7 +336,8 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	prev_avg = path->avg_bw;
 	prev_peak = path->peak_bw;
 	prev_seq = path->resume_seq;
-	need_reapply = path->resume_seq != seq ||
+	need_reapply = !path->vote_valid ||
+		       path->resume_seq != seq ||
 		       path->applied_tag != path->tag;
 
 	if (!need_reapply && prev_avg == avg_bw && prev_peak == peak_bw) {
@@ -348,7 +349,9 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	 * Keep zero-bandwidth paths in the fast path after resume. There is
 	 * no vote to restore, so avoid an unnecessary provider callback.
 	 */
-	if (need_reapply && !avg_bw && !peak_bw && !prev_avg && !prev_peak) {
+	if (path->vote_valid && need_reapply &&
+	    path->applied_tag == path->tag &&
+	    !avg_bw && !peak_bw && !prev_avg && !prev_peak) {
 		path->applied_tag = path->tag;
 		path->resume_seq = seq;
 		ret = 0;
@@ -360,6 +363,7 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 		path->peak_bw = peak_bw;
 		path->applied_tag = path->tag;
 		path->resume_seq = seq;
+		path->vote_valid = true;
 		ret = 0;
 		goto out_unlock;
 	}
@@ -374,6 +378,7 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 		path->avg_bw = prev_avg;
 		path->peak_bw = prev_peak;
 		path->resume_seq = prev_seq;
+		path->vote_valid = false;
 		goto out_unlock;
 	}
 
@@ -381,6 +386,7 @@ int icc_set_bw(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	path->peak_bw = peak_bw;
 	path->applied_tag = path->tag;
 	path->resume_seq = seq;
+	path->vote_valid = true;
 
 	ret = 0;
 out_unlock:
