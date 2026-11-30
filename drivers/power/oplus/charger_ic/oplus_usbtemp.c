@@ -466,32 +466,32 @@ static int oplus_chg_track_upload_usbtemp_info(struct oplus_chg_chip *chip, int 
 	memset(chip->usbtemp_load_trigger.crux_info, 0, sizeof(chip->usbtemp_load_trigger.crux_info));
 	oplus_chg_track_obtain_power_info(power_info, sizeof(power_info));
 	if (condition == USBTEMP_TRIGGER_CONDITION_1) {
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$reason@@%s", "first_condition");
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$batt_temp@@%d$$usb_temp_l@@%d"
 				  "$$usb_temp_r@@%d",
 				  chip->tbatt_temp, chip->usb_temp_l, chip->usb_temp_r);
 	} else if (condition == USBTEMP_TRIGGER_CONDITION_2) {
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$reason@@%s", "second_condition");
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$batt_temp@@%d$$usb_temp_l@@%d"
 				  "$$last_usb_temp_l@@%d"
 				  "$$usb_temp_r@@%d$$last_usb_temp_r@@%d",
 				  chip->tbatt_temp, chip->usb_temp_l, last_usb_temp_l, chip->usb_temp_r,
 				  last_usb_temp_r);
 	} else if (condition == USBTEMP_TRIGGER_CONDITION_COOL_DOWN) {
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$reason@@%s", "cool_down_condition");
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$batt_temp@@%d$$usb_temp_l@@%d"
 				  "$$usb_temp_r@@%d$$batt_current@@%d",
 				  chip->tbatt_temp, chip->usb_temp_l, chip->usb_temp_r, batt_current);
 	} else if (condition == USBTEMP_TRIGGER_CONDITION_COOL_DOWN_RECOVERY) {
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$reason@@%s", "cool_down_recovery_condition");
-		index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
+		index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index,
 				  "$$batt_temp@@%d$$usb_temp_l@@%d"
 				  "$$usb_temp_r@@%d$$batt_current@@%d",
 				  chip->tbatt_temp, chip->usb_temp_l, chip->usb_temp_r, batt_current);
@@ -500,7 +500,7 @@ static int oplus_chg_track_upload_usbtemp_info(struct oplus_chg_chip *chip, int 
 		return -1;
 	}
 
-	index += snprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index, "%s",
+	index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index, "%s",
 			  power_info);
 
 	schedule_delayed_work(&chip->usbtemp_load_trigger_work, 0);
