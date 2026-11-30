@@ -177,6 +177,9 @@ static unsigned long limits_mitigation_notify(struct cpufreq_qcom *c,
 		freq = readl_relaxed(c->reg_bases[REG_DOMAIN_STATE]) &
 				GENMASK(7, 0);
 		freq = DIV_ROUND_CLOSEST_ULL(freq * c->xo_rate, 1000);
+		/* Preserve the previous limit on invalid readback. */
+		if (!freq)
+			return 0;
 	} else {
 		cpu = cpumask_first(&c->related_cpus);
 		policy = cpufreq_cpu_get_raw(cpu);
@@ -193,22 +196,35 @@ static unsigned long limits_mitigation_notify(struct cpufreq_qcom *c,
 	return freq;
 }
 
+/* Read the software vote independently of the attained rate. */
+static unsigned long qcom_cpufreq_hw_requested_rate(struct cpufreq_qcom *c)
+{
+	u32 index;
+
+	if (!c->freqs || !c->lut_max_entries)
+		return 0;
+
+	index = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
+	if (index >= c->lut_max_entries)
+		return 0;
+
+	return c->freqs[index];
+}
+
 static void limits_dcvsh_poll(struct work_struct *work)
 {
 	struct cpufreq_qcom *c = container_of(work, struct cpufreq_qcom,
 						freq_poll_work.work);
 	unsigned long freq_limit, dcvsh_freq;
-	u32 regval, cpu;
+	u32 regval;
 
 	mutex_lock(&c->dcvsh_lock);
 
-	cpu = cpumask_first(&c->related_cpus);
-
 	freq_limit = limits_mitigation_notify(c, true);
 
-	dcvsh_freq = qcom_cpufreq_hw_get(cpu);
+	dcvsh_freq = qcom_cpufreq_hw_requested_rate(c);
 
-	if (freq_limit != dcvsh_freq) {
+	if (!freq_limit || !dcvsh_freq || freq_limit != dcvsh_freq) {
 		mod_delayed_work(system_highpri_wq, &c->freq_poll_work,
 				msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
 	} else {
@@ -401,7 +417,8 @@ static unsigned int qcom_cpufreq_hw_programmed_index(struct cpufreq_qcom *c,
 
 static int
 qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
-			  unsigned int index, bool *accepted)
+			  unsigned int index, bool *accepted,
+			  unsigned int *resolved_freq)
 {
 	struct cpufreq_qcom *c = policy->driver_data;
 	unsigned int actual_freq, curr_freq, curr_index, programmed_index;
@@ -503,6 +520,9 @@ update_scale:
 	if (accepted)
 		*accepted = !filtered;
 
+	if (resolved_freq)
+		*resolved_freq = actual_freq;
+
 	return 0;
 }
 
@@ -511,7 +531,7 @@ qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 			     unsigned int index)
 {
 	/* Preserve the slow-path and thermal callers' existing return contract. */
-	return qcom_cpufreq_hw_set_index(policy, index, NULL);
+	return qcom_cpufreq_hw_set_index(policy, index, NULL, NULL);
 }
 
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
@@ -544,17 +564,19 @@ qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 			    unsigned int target_freq)
 {
 	int index;
+	unsigned int resolved_freq;
 	bool accepted;
 
 	index = policy->cached_resolved_idx;
 	if (index < 0)
 		return 0;
 
-	if (qcom_cpufreq_hw_set_index(policy, index, &accepted) || !accepted)
+	if (qcom_cpufreq_hw_set_index(policy, index, &accepted,
+				      &resolved_freq) || !accepted)
 		return 0;
 
-	/* Clock settling or thermal limits do not mean the request was rejected. */
-	return qcom_cpufreq_hw_get(policy->cpu);
+	/* Reuse the frequency sampled during the transition. */
+	return resolved_freq;
 }
 
 static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
@@ -594,20 +616,22 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	if (c->dcvsh_irq > 0 && !c->is_irq_requested) {
 		snprintf(c->dcvsh_irq_name, sizeof(c->dcvsh_irq_name),
 					"dcvsh-irq-%d", policy->cpu);
+		/* Initialize state before the handler can execute. */
+		c->is_irq_enabled = true;
+		c->dcvsh_freq_limit = U32_MAX;
 		ret = devm_request_threaded_irq(cpu_dev, c->dcvsh_irq, NULL,
 			dcvsh_handle_isr, IRQF_TRIGGER_HIGH | IRQF_ONESHOT |
 			IRQF_NO_SUSPEND, c->dcvsh_irq_name, c);
 		if (ret) {
+			c->is_irq_enabled = false;
 			dev_err(cpu_dev, "Failed to register irq %d\n", ret);
 			return ret;
 		}
 
 		c->is_irq_requested = true;
-		c->is_irq_enabled = true;
 		c->freq_limit_attr.attr.name = "dcvsh_freq_limit";
 		c->freq_limit_attr.show = dcvsh_freq_limit_show;
 		c->freq_limit_attr.attr.mode = 0444;
-		c->dcvsh_freq_limit = U32_MAX;
 		device_create_file(cpu_dev, &c->freq_limit_attr);
 	}
 
@@ -1048,6 +1072,8 @@ static int qcom_get_related_cpus(int index, struct cpumask *m)
 
 		if (index == args.args[0])
 			cpumask_set_cpu(cpu, m);
+
+		of_node_put(args.np);
 	}
 
 	return 0;
@@ -1217,6 +1243,7 @@ static int qcom_resources_init(struct platform_device *pdev)
 		ret = qcom_cpu_resources_init(pdev, cpu, args.args[0],
 					      args.args[1], xo_rate,
 					      cpu_hw_rate);
+		of_node_put(args.np);
 		of_node_put(cpu_np);
 		if (ret)
 			return ret;
@@ -1342,6 +1369,7 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 				break;
 			}
 		}
+		of_node_put(phandle);
 	}
 
 	return 0;
