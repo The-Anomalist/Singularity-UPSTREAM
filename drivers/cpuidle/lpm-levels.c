@@ -98,6 +98,7 @@ struct lpm_history {
 struct ipi_history {
 	uint32_t interval[MAXSAMPLES];
 	uint32_t current_ptr;
+	uint32_t nsamp;
 	ktime_t cpu_idle_resched_ts;
 };
 
@@ -355,7 +356,7 @@ static enum hrtimer_restart histtimer_fn(struct hrtimer *h)
 
 static void histtimer_start(uint32_t time_us)
 {
-	uint64_t time_ns = time_us * NSEC_PER_USEC;
+	uint64_t time_ns = (u64)time_us * NSEC_PER_USEC;
 	ktime_t hist_ktime = ns_to_ktime(time_ns);
 	unsigned int cpu = raw_smp_processor_id();
 	struct hrtimer *cpu_histtimer = &per_cpu(histtimer, cpu);
@@ -392,7 +393,7 @@ static enum hrtimer_restart clusttimer_fn(struct hrtimer *h)
 
 static void clusttimer_start(struct lpm_cluster *cluster, uint32_t time_us)
 {
-	uint64_t time_ns = time_us * NSEC_PER_USEC;
+	uint64_t time_ns = (u64)time_us * NSEC_PER_USEC;
 	ktime_t clust_ktime = ns_to_ktime(time_ns);
 
 	cluster->histtimer.function = clusttimer_fn;
@@ -402,7 +403,7 @@ static void clusttimer_start(struct lpm_cluster *cluster, uint32_t time_us)
 
 static void msm_pm_set_timer(uint32_t modified_time_us)
 {
-	u64 modified_time_ns = modified_time_us * NSEC_PER_USEC;
+	u64 modified_time_ns = (u64)modified_time_us * NSEC_PER_USEC;
 	ktime_t modified_ktime = ns_to_ktime(modified_time_ns);
 
 	struct hrtimer *timer = this_cpu_ptr(&lpm_hrtimer);
@@ -433,12 +434,14 @@ static void biastimer_start(u64 time_ns)
 	hrtimer_start(cpu_biastimer, bias_ktime, HRTIMER_MODE_REL_PINNED);
 }
 
-static uint64_t find_deviation(int *interval, uint32_t ref_stddev,
+static uint64_t find_deviation(const uint32_t *interval, uint32_t ref_stddev,
 				int64_t *stime)
 {
 	int divisor, i;
 	uint64_t max, avg, stddev;
 	int64_t thresh = LLONG_MAX;
+
+	*stime = 0;
 
 	do {
 		max = avg = divisor = stddev = 0;
@@ -452,18 +455,22 @@ static uint64_t find_deviation(int *interval, uint32_t ref_stddev,
 					max = value;
 			}
 		}
+		if (!divisor)
+			return 0;
+
 		do_div(avg, divisor);
 
 		for (i = 0; i < MAXSAMPLES; i++) {
 			int64_t value = interval[i];
 
 			if (value <= thresh) {
-				int64_t diff = value - avg;
+				u64 diff = value >= avg ?
+					value - avg : avg - value;
 
-				stddev += diff * diff;
+				stddev += div64_u64(diff * diff,
+						    divisor);
 			}
 		}
-		do_div(stddev, divisor);
 		stddev = int_sqrt(stddev);
 
 	/*
@@ -472,6 +479,9 @@ static uint64_t find_deviation(int *interval, uint32_t ref_stddev,
 	 */
 		if (((avg > stddev * 6) && (divisor >= (MAXSAMPLES - 1)))
 					|| stddev <= ref_stddev) {
+			if (!avg)
+				return 0;
+
 			*stime = ktime_to_us(ktime_get()) + avg;
 			return avg;
 		}
@@ -545,7 +555,7 @@ static uint64_t lpm_cpuidle_predict(struct cpuidle_device *dev,
 					total += history->resi[i];
 				}
 			}
-			if (failed >= cpu->ref_premature_cnt) {
+			if (failed && failed >= cpu->ref_premature_cnt) {
 				*idx_restrict = j;
 				do_div(total, failed);
 				for (i = 0; i < j; i++) {
@@ -567,6 +577,9 @@ static uint64_t lpm_cpuidle_predict(struct cpuidle_device *dev,
 	}
 
 	if (*idx_restrict_time || !cpu->ipi_prediction || !lpm_ipi_prediction)
+		return 0;
+
+	if (ipi_history->nsamp < MAXSAMPLES)
 		return 0;
 
 	avg = find_deviation(ipi_history->interval, cpu->ref_stddev
@@ -610,10 +623,13 @@ static void clear_predict_history(void)
 		for (i = 0; i < MAXSAMPLES; i++) {
 			history->resi[i]  = 0;
 			history->mode[i] = -1;
-			history->hptr = 0;
-			history->nsamp = 0;
-			history->stime = 0;
 		}
+
+		history->hptr = 0;
+		history->nsamp = 0;
+		history->stime = 0;
+		history->hinvalid = 0;
+		history->htmr_wkup = 0;
 	}
 }
 
@@ -652,8 +668,10 @@ static void calculate_next_wakeup(uint32_t *next_wakeup_us,
 	if (!next_event_us)
 		return;
 
-	if (next_event_us < lvl_latency_us)
+	if (next_event_us <= lvl_latency_us) {
+		*next_wakeup_us = 0;
 		return;
+	}
 
 	if (next_event_us < sleep_us)
 		*next_wakeup_us = next_event_us - lvl_latency_us;
@@ -720,6 +738,12 @@ static int cpu_power_select(struct cpuidle_device *dev,
 		if (i >= idx_restrict)
 			break;
 
+		if (i && next_event_us &&
+		    next_event_us <= lvl_latency_us)
+			break;
+
+		predicted = min_t(u64, predicted,
+				  next_wakeup_us);
 		best_level = i;
 
 		if (next_event_us > lvl_latency_us &&
@@ -747,15 +771,17 @@ static int cpu_power_select(struct cpuidle_device *dev,
 
 	if ((predicted || (idx_restrict != cpu->nlevels + 1)) &&
 	    (best_level < (cpu->nlevels-1))) {
-		htime = predicted + cpu->tmr_add;
-		if (lpm_ipi_prediction && cpu->ipi_prediction)
-			htime += DEFAULT_IPI_TIMER_ADD;
+		u64 duration = predicted + cpu->tmr_add;
+
+		if (ipi_predicted)
+			duration += DEFAULT_IPI_TIMER_ADD;
+		htime = min_t(u64, duration, U32_MAX);
 		if (!predicted)
 			htime = idx_restrict_time;
 		else if (htime > max_residency)
 			htime = max_residency;
 
-		if ((next_wakeup_us > htime) &&
+		if (htime && (next_wakeup_us > htime) &&
 			((next_wakeup_us - htime) > max_residency))
 			histtimer_start(htime);
 	}
@@ -923,7 +949,13 @@ static void update_cluster_history(struct cluster_history *history, int idx)
 		return;
 
 	if ((history->entry_idx == -1) || (history->entry_idx == idx)) {
-		residency = ktime_to_us(ktime_get()) - history->entry_time;
+		s64 now = ktime_to_us(ktime_get());
+
+		if (!history->entry_time || now < history->entry_time)
+			return;
+
+		residency = min_t(u64,
+			now - history->entry_time, U32_MAX);
 	} else
 		return;
 
@@ -1047,7 +1079,7 @@ static int cluster_select(struct lpm_cluster *cluster, bool from_idle,
 		if (from_idle && latency_us < pwr_params->exit_latency)
 			break;
 
-		if (sleep_us < (pwr_params->exit_latency +
+		if (sleep_us < ((u64)pwr_params->exit_latency +
 						pwr_params->entry_latency))
 			break;
 
@@ -1094,6 +1126,17 @@ static int cluster_configure(struct lpm_cluster *cluster, int idx,
 				|| is_IPI_pending(&online_cpus))
 		return -EPERM;
 
+	if (level->notify_rpm) {
+		cpu = get_next_online_cpu(from_idle);
+		cpumask_copy(&cpumask, cpumask_of(cpu));
+		if (sys_pm_ops && sys_pm_ops->enter)
+			if (sys_pm_ops->enter(&cpumask))
+				return -EBUSY;
+
+		clear_predict_history();
+		clear_cl_predict_history();
+	}
+
 	if (idx != cluster->default_level) {
 		update_debug_pc_event(CLUSTER_ENTER, idx,
 			cluster->num_children_in_sync.bits[0],
@@ -1108,23 +1151,14 @@ static int cluster_configure(struct lpm_cluster *cluster, int idx,
 						ktime_to_us(ktime_get()));
 	}
 
-	if (level->notify_rpm) {
-		cpu = get_next_online_cpu(from_idle);
-		cpumask_copy(&cpumask, cpumask_of(cpu));
-		clear_predict_history();
-		clear_cl_predict_history();
-		if (sys_pm_ops && sys_pm_ops->enter)
-			if ((sys_pm_ops->enter(&cpumask)))
-				return -EBUSY;
-	}
-
 	cluster->last_level = idx;
 
 	if (predicted && (idx < (cluster->nlevels - 1))) {
 		struct power_params *pwr_params = &cluster->levels[idx].pwr;
 
-		clusttimer_start(cluster, pwr_params->max_residency +
-							cluster->tmr_add);
+		clusttimer_start(cluster, min_t(u64,
+			(u64)pwr_params->max_residency + cluster->tmr_add,
+			U32_MAX));
 	}
 
 	return 0;
@@ -1177,9 +1211,9 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 			struct power_params *pwr_params =
 						&cluster->levels[0].pwr;
 
-			clusttimer_start(cluster,
-					pwr_params->max_residency +
-					cluster->tmr_add);
+			clusttimer_start(cluster, min_t(u64,
+				(u64)pwr_params->max_residency +
+				cluster->tmr_add, U32_MAX));
 
 			goto failed;
 		}
@@ -1193,8 +1227,14 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 
 	if (!IS_ERR_OR_NULL(cluster->stats))
 		cluster->stats->sleep_time = start_time;
-	cluster_prepare(cluster->parent, &cluster->num_children_in_sync, i,
+	if (cluster->parent &&
+	    i >= cluster->parent->min_child_level &&
+	    !cluster->parent_vote_active) {
+		cluster_prepare(cluster->parent,
+			&cluster->num_children_in_sync, i,
 			from_idle, start_time);
+		cluster->parent_vote_active = true;
+	}
 
 	spin_unlock(&cluster->sync_lock);
 	return;
@@ -1239,8 +1279,11 @@ static void cluster_unprepare(struct lpm_cluster *cluster,
 		(cluster->last_level == cluster->default_level))
 		update_cluster_history(&cluster->history, cluster->last_level);
 
-	if (!first_cpu || cluster->last_level == cluster->default_level)
+	if (!first_cpu)
 		goto unlock_return;
+
+	if (cluster->last_level == cluster->default_level)
+		goto parent_unprepare;
 
 	if (!IS_ERR_OR_NULL(cluster->stats) && cluster->stats->sleep_time)
 		cluster->stats->sleep_time = end_time -
@@ -1266,8 +1309,13 @@ static void cluster_unprepare(struct lpm_cluster *cluster,
 	if (from_idle)
 		update_cluster_history(&cluster->history, last_level);
 
-	cluster_unprepare(cluster->parent, &cluster->child_cpus,
-			last_level, from_idle, end_time, success);
+parent_unprepare:
+	if (cluster->parent_vote_active) {
+		cluster->parent_vote_active = false;
+		cluster_unprepare(cluster->parent,
+			&cluster->child_cpus, last_level,
+			from_idle, end_time, success);
+	}
 unlock_return:
 	spin_unlock(&cluster->sync_lock);
 }
@@ -1402,9 +1450,17 @@ static void update_ipi_history(int cpu)
 	struct ipi_history *history = &per_cpu(cpu_ipi_history, cpu);
 	ktime_t now = ktime_get();
 
+	if (!history->cpu_idle_resched_ts) {
+		history->cpu_idle_resched_ts = now;
+		return;
+	}
+
 	history->interval[history->current_ptr] =
-			ktime_to_us(ktime_sub(now,
-			history->cpu_idle_resched_ts));
+		clamp_t(s64, ktime_us_delta(now,
+			history->cpu_idle_resched_ts), 0, U32_MAX);
+	if (history->nsamp < MAXSAMPLES)
+		history->nsamp++;
+
 	(history->current_ptr)++;
 	if (history->current_ptr >= MAXSAMPLES)
 		history->current_ptr = 0;

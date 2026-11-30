@@ -102,6 +102,7 @@ struct lpm_cluster {
 	int min_child_level;
 	int default_level;
 	int last_level;
+	bool parent_vote_active;
 	uint32_t tmr_add;
 	bool lpm_prediction;
 	struct list_head cpu;
