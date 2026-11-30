@@ -645,7 +645,11 @@ int oplus_usbtemp_monitor_common(void *data)
 	       chip->usbtemp_max_temp_thr, chip->usbtemp_temp_up_time_thr);
 	while (!kthread_should_stop()) {
 		if (chip->chg_ops->oplus_usbtemp_monitor_condition != NULL) {
-			wait_event_interruptible(chip->oplus_usbtemp_wq, chip->usbtemp_check);
+			if (wait_event_interruptible(chip->oplus_usbtemp_wq,
+				chip->usbtemp_check || kthread_should_stop()))
+				continue;
+			if (kthread_should_stop())
+				break;
 		} else {
 			pr_err("[oplus_usbtemp_monitor_main]:condition pointer is NULL");
 			return 0;
@@ -1338,7 +1342,11 @@ int oplus_usbtemp_monitor_common_new_method(void *data)
 	       chip->usbtemp_max_temp_thr, chip->usbtemp_temp_up_time_thr);
 	while (!kthread_should_stop()) {
 		if (chip->chg_ops->oplus_usbtemp_monitor_condition != NULL) {
-			wait_event_interruptible(chip->oplus_usbtemp_wq_new_method, chip->usbtemp_check);
+			if (wait_event_interruptible(chip->oplus_usbtemp_wq_new_method,
+				chip->usbtemp_check || kthread_should_stop()))
+				continue;
+			if (kthread_should_stop())
+				break;
 		} else {
 			pr_err("[oplus_usbtemp_monitor_common_new_method]:condition pointer is NULL");
 			return 0;
