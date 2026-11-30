@@ -16100,6 +16100,9 @@ static void oplus_usbpd_response_cb(struct usbpd_svid_handler *hdlr, u8 cmd, enu
 				    const u32 *vdos, int num_vdos)
 {
 	int i = 0;
+	if (!vdos || num_vdos < 3 || !g_oplus_chip)
+		return;
+
 	chg_err("dp_usbpd_response_cb\n");
 	for (i = 0; i < ARRAY_SIZE(pd_svooc_abnormal_adapter); i++) {
 		if (pd_svooc_abnormal_adapter[i] == vdos[2]) {
