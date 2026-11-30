@@ -796,6 +796,7 @@ static u64 _sde_core_perf_get_core_clk_rate(struct sde_kms *kms)
 	struct drm_crtc *tmp_crtc;
 	struct sde_crtc *sde_crtc;
 	u64 tmp_rate;
+	long rounded_rate;
 
 	drm_for_each_crtc(tmp_crtc, kms->dev) {
 		if (_sde_core_perf_crtc_is_power_on(tmp_crtc)) {
@@ -806,7 +807,10 @@ static u64 _sde_core_perf_get_core_clk_rate(struct sde_kms *kms)
 
 			clk_rate = max(tmp_rate, clk_rate);
 
-			clk_rate = clk_round_rate(kms->perf.core_clk, clk_rate);
+			rounded_rate = clk_round_rate(kms->perf.core_clk,
+					clk_rate);
+			if (rounded_rate > 0)
+				clk_rate = rounded_rate;
 		}
 	}
 
@@ -935,6 +939,9 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 	struct sde_core_perf_params *new, *old;
 	int update_bus = 0, update_clk = 0, update_llcc = 0;
 	u64 clk_rate = 0;
+	u64 previous_clk_rate;
+	struct sde_core_perf_params previous_perf;
+	bool previous_mode_changed;
 	struct sde_crtc *sde_crtc;
 	struct sde_crtc_state *sde_cstate;
 	int ret, i;
@@ -971,6 +978,9 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 
 	old = &sde_crtc->cur_perf;
 	new = &sde_crtc->new_perf;
+	previous_perf = *old;
+	previous_clk_rate = old->core_clk_rate;
+	previous_mode_changed = kms->perf.perf_tune.mode_changed;
 
 	if (_sde_core_perf_crtc_is_power_on(crtc) && !stop_req) {
 		_sde_core_perf_crtc_update_check(crtc, params_changed,
@@ -1005,9 +1015,27 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 	    ((get_sde_rsc_current_state(SDE_RSC_INDEX) != SDE_RSC_CLK_STATE
 	      && params_changed) ||
 	    (get_sde_rsc_current_state(SDE_RSC_INDEX) == SDE_RSC_CLK_STATE
-	      && update_bus)))
-		sde_rsc_client_trigger_vote(sde_cstate->rsc_client,
+	      && update_bus))) {
+		ret = sde_rsc_client_trigger_vote(sde_cstate->rsc_client,
 				update_bus ? true : false);
+		if (ret) {
+			SDE_ERROR("RSC bandwidth transaction failed: %d\n",
+					ret);
+
+			for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
+				old->bw_ctl[i] = previous_perf.bw_ctl[i];
+				old->max_per_pipe_ib[i] =
+					previous_perf.max_per_pipe_ib[i];
+			}
+
+			old->core_clk_rate = previous_clk_rate;
+			kms->perf.perf_tune.mode_changed =
+				previous_mode_changed;
+
+			mutex_unlock(&sde_core_perf_lock);
+			return;
+		}
+	}
 
 	/*
 	 * Update the clock after bandwidth vote to ensure
@@ -1023,6 +1051,9 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 		if (ret) {
 			SDE_ERROR("failed to set %s clock rate %llu\n",
 					kms->perf.clk_name, clk_rate);
+			old->core_clk_rate = previous_clk_rate;
+			kms->perf.perf_tune.mode_changed =
+				previous_mode_changed;
 			mutex_unlock(&sde_core_perf_lock);
 			return;
 		}

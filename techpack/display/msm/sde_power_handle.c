@@ -330,7 +330,8 @@ static int _sde_power_data_bus_set_quota(
 			pdbus->data_bus_scale_table;
 		u32 total_data_paths_cnt = pdbus->data_paths_cnt;
 
-		if (!bw_table || !total_data_paths_cnt ||
+		if (!bw_table || bw_table->num_usecases < 2 ||
+		    !total_data_paths_cnt ||
 		    total_data_paths_cnt > MAX_AXI_PORT_COUNT) {
 			pr_err("invalid input\n");
 			return -EINVAL;

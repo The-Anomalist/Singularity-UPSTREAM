@@ -590,10 +590,12 @@ static int sde_rsc_state_update(struct sde_rsc_priv *rsc,
 
 	if (rsc->power_collapse) {
 		rc = sde_rsc_mode2_exit(rsc, state);
-		if (rc)
+		if (rc) {
 			pr_err("power collapse: mode2 exit failed\n");
-		else
-			rsc->power_collapse = false;
+			return rc;
+		}
+
+		rsc->power_collapse = false;
 	}
 
 	switch (state) {
@@ -655,7 +657,7 @@ static int sde_rsc_state_update(struct sde_rsc_priv *rsc,
 
 	default:
 		pr_err("state:%d handling is not supported\n", state);
-		break;
+		return -EINVAL;
 	}
 
 	return rc;

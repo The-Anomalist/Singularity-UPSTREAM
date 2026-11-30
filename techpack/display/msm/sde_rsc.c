@@ -895,6 +895,8 @@ int sde_rsc_client_state_update(struct sde_rsc_client *caller_client,
 	int *wait_vblank_crtc_id)
 {
 	int rc = 0;
+	int old_crtc_id;
+	enum sde_rsc_state old_client_state;
 	struct sde_rsc_priv *rsc;
 
 	if (!caller_client) {
@@ -915,14 +917,26 @@ int sde_rsc_client_state_update(struct sde_rsc_client *caller_client,
 	mutex_lock(&rsc->client_lock);
 	SDE_EVT32_VERBOSE(caller_client->id, caller_client->current_state,
 			state, rsc->current_state, SDE_EVTLOG_FUNC_ENTRY);
-	caller_client->crtc_id = crtc_id;
-	caller_client->current_state = state;
+	if (state != SDE_RSC_IDLE_STATE &&
+	    state != SDE_RSC_CMD_STATE &&
+	    state != SDE_RSC_VID_STATE &&
+	    state != SDE_RSC_CLK_STATE) {
+		rc = -EINVAL;
+		goto end;
+	}
 
 	if (rsc->master_drm == NULL) {
 		pr_err("invalid master component binding\n");
 		rc = -EINVAL;
 		goto end;
-	} else if ((rsc->current_state == state) && !config) {
+	}
+
+	old_crtc_id = caller_client->crtc_id;
+	old_client_state = caller_client->current_state;
+	caller_client->crtc_id = crtc_id;
+	caller_client->current_state = state;
+
+	if ((rsc->current_state == state) && !config) {
 		pr_debug("no state change: %d\n", state);
 		goto end;
 	}
@@ -931,8 +945,14 @@ int sde_rsc_client_state_update(struct sde_rsc_client *caller_client,
 		__builtin_return_address(0), rsc->current_state,
 		caller_client->name, state);
 
-	if (rsc->current_state == SDE_RSC_IDLE_STATE)
-		sde_rsc_resource_enable(rsc);
+	if (rsc->current_state == SDE_RSC_IDLE_STATE) {
+		rc = sde_rsc_resource_enable(rsc);
+		if (rc) {
+			caller_client->crtc_id = old_crtc_id;
+			caller_client->current_state = old_client_state;
+			goto end;
+		}
+	}
 
 	switch (state) {
 	case SDE_RSC_IDLE_STATE:
@@ -967,6 +987,7 @@ int sde_rsc_client_state_update(struct sde_rsc_client *caller_client,
 
 	default:
 		pr_err("invalid state handling %d\n", state);
+		rc = -EINVAL;
 		break;
 	}
 
@@ -1063,8 +1084,6 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 		    rsc->bw_config.new_ib_vote[i] > rsc->bw_config.ib_vote[i])
 			bw_increase = true;
 
-		rsc->bw_config.ab_vote[i] = rsc->bw_config.new_ab_vote[i];
-		rsc->bw_config.ib_vote[i] = rsc->bw_config.new_ib_vote[i];
 	}
 
 	rc = sde_rsc_resource_enable(rsc);
@@ -1082,12 +1101,28 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 			}
 		}
 
-		rpmh_invalidate(rsc->rpmh_dev);
-		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++)
-			sde_power_data_bus_set_quota(&rsc->phandle,
-				i, rsc->bw_config.ab_vote[i],
-				rsc->bw_config.ib_vote[i]);
-		rpmh_flush(rsc->rpmh_dev);
+		rc = rpmh_invalidate(rsc->rpmh_dev);
+		if (rc)
+			goto vote_failed;
+
+		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
+			rc = sde_power_data_bus_set_quota(&rsc->phandle,
+				i, rsc->bw_config.new_ab_vote[i],
+				rsc->bw_config.new_ib_vote[i]);
+			if (rc)
+				goto vote_failed;
+		}
+
+		rc = rpmh_flush(rsc->rpmh_dev);
+		if (rc)
+			goto vote_failed;
+
+		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
+			rsc->bw_config.ab_vote[i] =
+				rsc->bw_config.new_ab_vote[i];
+			rsc->bw_config.ib_vote[i] =
+				rsc->bw_config.new_ib_vote[i];
+		}
 	}
 
 	if (rsc->hw_ops.bwi_status &&
@@ -1095,6 +1130,13 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 	     rsc->current_state == SDE_RSC_VID_STATE))
 		rsc->hw_ops.bwi_status(rsc, bw_increase);
 	else if (rsc->hw_ops.tcs_use_ok)
+		rsc->hw_ops.tcs_use_ok(rsc);
+
+	goto end;
+
+vote_failed:
+	pr_err_ratelimited("bandwidth transaction failed: %d\n", rc);
+	if (rsc->hw_ops.tcs_use_ok)
 		rsc->hw_ops.tcs_use_ok(rsc);
 
 end:
