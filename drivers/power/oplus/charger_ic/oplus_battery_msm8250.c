@@ -44,6 +44,7 @@
 #include <linux/proc_fs.h>
 #include <linux/iio/consumer.h>
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/usbpd.h>
 //#include <soc/oplus/system/boot_mode.h>
@@ -1565,11 +1566,14 @@ int smblib_set_usb_suspend(struct smb_charger *chg, bool suspend)
 	if (suspend)
 		vote(chg->icl_irq_disable_votable, USB_SUSPEND_VOTER, true, 0);
 
-	suspend_usb = suspend;
 
 	rc = smblib_masked_write(chg, USBIN_CMD_IL_REG, USBIN_SUSPEND_BIT, suspend ? USBIN_SUSPEND_BIT : 0);
-	if (rc < 0)
+	if (rc < 0) {
 		smblib_err(chg, "Couldn't write %s to USBIN_SUSPEND_BIT rc=%d\n", suspend ? "suspend" : "resume", rc);
+		return rc;
+	}
+
+	suspend_usb = suspend;
 
 	if (!suspend)
 		vote(chg->icl_irq_disable_votable, USB_SUSPEND_VOTER, false, 0);
@@ -8350,7 +8354,7 @@ void oplus_usbtemp_recover_work(struct work_struct *work)
 		return;
 	}
 
-	oplus_usbtemp_recover_func(g_oplus_chip);
+	oplus_usbtemp_recover_func(chip);
 }
 #endif /* OPLUS_FEATURE_CHG_BASIC */
 
@@ -10457,12 +10461,16 @@ static void oplus_ccdetect_irq_register(struct oplus_chg_chip *chip)
 					chip);
 	if (ret < 0) {
 		chg_err("Unable to request ccdetect-change irq: %d\n", ret);
+		return;
 	}
+	chg->ccdetect_irq_registered = true;
 	printk(KERN_ERR "%s: !!!!! irq register\n", __FUNCTION__);
 
 	ret = enable_irq_wake(chg->ccdetect_irq);
 	if (ret != 0) {
 		chg_err("enable_irq_wake: ccdetect_irq failed %d\n", ret);
+	} else {
+		chg->ccdetect_irq_wake_enabled = true;
 	}
 }
 #endif /* OPLUS_FEATURE_CHG_BASIC */
@@ -10507,6 +10515,9 @@ void oplus_get_usbtemp_volt(struct oplus_chg_chip *chip)
 		printk(KERN_ERR "[OPLUS_CHG][%s]: smb5_chg not ready!\n", __func__);
 		return;
 	}
+	chip->usbtemp_sample_l_valid = false;
+	chip->usbtemp_sample_r_valid = false;
+
 	chg = &chip->pmic_spmi.smb5_chip->chg;
 
 	if (IS_ERR_OR_NULL(chg->iio.usbtemp_v_chan)) {
@@ -10531,6 +10542,7 @@ void oplus_get_usbtemp_volt(struct oplus_chg_chip *chip)
 
 	chip->usbtemp_volt_l = usbtemp_volt;
 	usbtemp_volt_l_pre = usbtemp_volt;
+	chip->usbtemp_sample_l_valid = true;
 usbtemp_next:
 	usbtemp_volt = 0;
 	if (IS_ERR_OR_NULL(chg->iio.usbtemp_sup_v_chan)) {
@@ -10555,6 +10567,7 @@ usbtemp_next:
 
 	chip->usbtemp_volt_r = usbtemp_volt;
 	usbtemp_volt_r_pre = usbtemp_volt;
+	chip->usbtemp_sample_r_valid = true;
 
 	//chg_err("usbtemp_volt_l:%d, usbtemp_volt_r:%d\n",chip->usbtemp_volt_l, chip->usbtemp_volt_r);
 }
@@ -10948,20 +10961,27 @@ bool oplus_usbtemp_condition(void)
 	return false;
 }
 
-static void oplus_usbtemp_thread_init(void)
+static int oplus_usbtemp_thread_init(void)
 {
 	struct oplus_chg_chip *chip = g_oplus_chip;
 	struct smb_charger *chg;
 	int rc = 0;
 
 	if (!chip) {
-		return;
+		return -ENODEV;
 	}
 	chg = &chip->pmic_spmi.smb5_chip->chg;
 
-	oplus_usbtemp_kthread = kthread_run(oplus_usbtemp_monitor_common, g_oplus_chip, "usbtemp_kthread");
+	oplus_usbtemp_kthread = kthread_create(oplus_usbtemp_monitor_common, g_oplus_chip, "usbtemp_kthread");
 	if (IS_ERR(oplus_usbtemp_kthread)) {
-		chg_err("failed to cread oplus_usbtemp_kthread\n");
+		chg_err("failed to create oplus_usbtemp_kthread: %ld\n",
+			PTR_ERR(oplus_usbtemp_kthread));
+		rc = PTR_ERR(oplus_usbtemp_kthread);
+		oplus_usbtemp_kthread = NULL;
+		return rc;
+	} else {
+		get_task_struct(oplus_usbtemp_kthread);
+		wake_up_process(oplus_usbtemp_kthread);
 	}
 
 	if (chg && chg->adc_check_pulse) {
@@ -10973,6 +10993,75 @@ static void oplus_usbtemp_thread_init(void)
 		if (rc < 0) {
 			dev_err(chg->dev, "Couldn't configure 0x1283 rc=%d\n", rc);
 		}
+	}
+	return 0;
+}
+
+static void oplus_ccdetect_cleanup(struct oplus_chg_chip *chip)
+{
+	struct smb_charger *chg;
+
+	if (!chip)
+		return;
+
+	chg = &chip->pmic_spmi.smb5_chip->chg;
+
+	if (chg->ccdetect_irq_registered) {
+		if (chg->ccdetect_irq_wake_enabled) {
+			disable_irq_wake(chg->ccdetect_irq);
+			chg->ccdetect_irq_wake_enabled = false;
+		}
+
+		devm_free_irq(chip->dev, chg->ccdetect_irq, chip);
+		chg->ccdetect_irq_registered = false;
+	}
+
+	cancel_delayed_work_sync(&chg->ccdetect_work);
+#ifdef OPLUS_CUSTOM_OP_DEF
+	cancel_delayed_work_sync(&chg->recovery_suspend_work);
+#endif
+	cancel_delayed_work_sync(&usbtemp_recover_work);
+
+	if (!IS_ERR_OR_NULL(chg->awake_votable))
+		vote(chg->awake_votable, CCDETECT_VOTER, false, 0);
+}
+
+static void oplus_usbtemp_recovery_cleanup(struct oplus_chg_chip *chip)
+{
+	if (!chip)
+		return;
+
+	WRITE_ONCE(chip->usbtemp_recovery_stopping, true);
+
+	if (chip->usbtemp_alarm_initialized) {
+		alarm_cancel(&chip->usbtemp_alarm_timer);
+		flush_work(&chip->usbtemp_restart_work);
+
+		/* Catch a rearm from work already running at shutdown. */
+		alarm_cancel(&chip->usbtemp_alarm_timer);
+		flush_work(&chip->usbtemp_restart_work);
+
+		chip->usbtemp_alarm_initialized = false;
+	}
+
+	if (chip->usbtemp_tracking_initialized) {
+		cancel_delayed_work_sync(&chip->usbtemp_load_trigger_work);
+		chip->usbtemp_tracking_initialized = false;
+	}
+
+	wakeup_source_unregister(chip->usbtemp_alarm_ws);
+	chip->usbtemp_alarm_ws = NULL;
+
+	wakeup_source_unregister(chip->usbtemp_direct_ws);
+	chip->usbtemp_direct_ws = NULL;
+}
+
+static void oplus_usbtemp_thread_stop(void)
+{
+	if (oplus_usbtemp_kthread) {
+		kthread_stop(oplus_usbtemp_kthread);
+		put_task_struct(oplus_usbtemp_kthread);
+		oplus_usbtemp_kthread = NULL;
 	}
 }
 
@@ -16532,6 +16621,15 @@ static int smb5_probe(struct platform_device *pdev)
 		goto free_irq;
 	}
 #ifdef OPLUS_FEATURE_CHG_BASIC
+	oplus_chip->usbtemp_direct_ws =
+		wakeup_source_register(oplus_chip->dev, "oplus_usbtemp_direct");
+	oplus_chip->usbtemp_alarm_ws =
+		wakeup_source_register(oplus_chip->dev, "oplus_usbtemp_alarm");
+
+	if (!oplus_chip->usbtemp_direct_ws ||
+	    !oplus_chip->usbtemp_alarm_ws)
+		dev_warn(chg->dev, "USB temperature wakeup source registration failed\n");
+
 	if (oplus_ccdetect_check_is_gpio(oplus_chip) == true)
 		oplus_ccdetect_irq_register(oplus_chip);
 #endif
@@ -16548,7 +16646,11 @@ static int smb5_probe(struct platform_device *pdev)
 	//		smbchg_charging_disble();
 	oplus_chg_wake_update_work();
 	if (qpnp_is_power_off_charging() == false) {
-		oplus_tbatt_power_off_task_init(oplus_chip);
+		int thermal_rc = oplus_tbatt_power_off_task_init(oplus_chip);
+
+		if (thermal_rc)
+			dev_err(chg->dev, "Battery temperature monitor initialization failed: %d\n",
+				thermal_rc);
 	}
 #endif
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -16565,8 +16667,13 @@ static int smb5_probe(struct platform_device *pdev)
 	oplus_chip->con_temp = con_temp_855;
 	oplus_chip->len_array = ARRAY_SIZE(con_temp_855);
 #endif
-	if (oplus_usbtemp_check_is_support() == true)
-		oplus_usbtemp_thread_init();
+	if (oplus_usbtemp_check_is_support() == true) {
+		int thermal_rc = oplus_usbtemp_thread_init();
+
+		if (thermal_rc)
+			dev_err(chg->dev, "USB temperature monitor initialization failed: %d\n",
+				thermal_rc);
+	}
 
 	oplus_chg_configfs_init(oplus_chip);
 #endif
@@ -16596,6 +16703,14 @@ static int smb5_probe(struct platform_device *pdev)
 free_irq:
 	smb5_free_interrupts(chg);
 cleanup:
+#ifdef OPLUS_FEATURE_CHG_BASIC
+	if (g_oplus_chip)
+		WRITE_ONCE(g_oplus_chip->usbtemp_recovery_stopping, true);
+	oplus_ccdetect_cleanup(g_oplus_chip);
+	oplus_usbtemp_thread_stop();
+	oplus_usbtemp_recovery_cleanup(g_oplus_chip);
+	oplus_tbatt_power_off_task_stop(g_oplus_chip);
+#endif
 	smblib_deinit(chg);
 	platform_set_drvdata(pdev, NULL);
 
@@ -16611,6 +16726,14 @@ static int smb5_remove(struct platform_device *pdev)
 	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG, BC1P2_SRC_DETECT_BIT, BC1P2_SRC_DETECT_BIT);
 
 	smb5_free_interrupts(chg);
+#ifdef OPLUS_FEATURE_CHG_BASIC
+	if (g_oplus_chip)
+		WRITE_ONCE(g_oplus_chip->usbtemp_recovery_stopping, true);
+	oplus_ccdetect_cleanup(g_oplus_chip);
+	oplus_usbtemp_thread_stop();
+	oplus_usbtemp_recovery_cleanup(g_oplus_chip);
+	oplus_tbatt_power_off_task_stop(g_oplus_chip);
+#endif
 	smblib_deinit(chg);
 	sysfs_remove_groups(&chg->dev->kobj, smb5_groups);
 	platform_set_drvdata(pdev, NULL);

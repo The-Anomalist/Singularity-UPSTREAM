@@ -1038,6 +1038,14 @@ struct oplus_chg_chip {
 	struct delayed_work parallel_batt_chg_check_work;
 	struct alarm usbtemp_alarm_timer;
 	struct work_struct usbtemp_restart_work;
+	bool usbtemp_alarm_initialized;
+	bool usbtemp_recovery_stopping;
+	bool usbtemp_sample_l_valid;
+	bool usbtemp_sample_r_valid;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 9, 0)
+	struct wakeup_source *usbtemp_direct_ws;
+	struct wakeup_source *usbtemp_alarm_ws;
+#endif
 	struct delayed_work parallel_chg_mos_test_work;
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0))
 	struct wake_lock suspend_lock;
@@ -1392,6 +1400,7 @@ struct oplus_chg_chip {
 	struct delayed_work vbatt_too_low_load_trigger_work;
 	oplus_chg_track_trigger usbtemp_load_trigger;
 	struct delayed_work usbtemp_load_trigger_work;
+	bool usbtemp_tracking_initialized;
 	oplus_chg_track_trigger vbatt_diff_over_load_trigger;
 	struct delayed_work vbatt_diff_over_load_trigger_work;
 	oplus_chg_track_trigger cool_down_match_err_load_trigger;
@@ -1766,6 +1775,7 @@ int oplus_is_rf_ftm_mode(void);
 int oplus_get_charger_chip_st(void);
 void oplus_chg_set_allow_switch_to_fastchg(bool allow);
 int oplus_tbatt_power_off_task_init(struct oplus_chg_chip *chip);
+void oplus_tbatt_power_off_task_stop(struct oplus_chg_chip *chip);
 void oplus_tbatt_power_off_task_wakeup(void);
 bool oplus_get_chg_powersave(void);
 int oplus_get_chg_unwakelock(void);

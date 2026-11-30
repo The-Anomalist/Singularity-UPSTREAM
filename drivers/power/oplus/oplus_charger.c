@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/of_gpio.h>
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 #include <linux/version.h>
 #include <linux/reboot.h>
 #include <linux/module.h>
@@ -3734,6 +3735,7 @@ static int oplus_chg_track_init(struct oplus_chg_chip *chip)
 	INIT_DELAYED_WORK(&chip->uisoc_keep_1_t_load_trigger_work, oplus_chg_track_uisoc_keep_1_t_load_trigger_work);
 	INIT_DELAYED_WORK(&chip->vbatt_too_low_load_trigger_work, oplus_chg_track_vbatt_too_low_load_trigger_work);
 	INIT_DELAYED_WORK(&chip->usbtemp_load_trigger_work, oplus_chg_track_usbtemp_load_trigger_work);
+	chip->usbtemp_tracking_initialized = true;
 	INIT_DELAYED_WORK(&chip->vbatt_diff_over_load_trigger_work, oplus_chg_track_vbatt_diff_over_load_trigger_work);
 	INIT_DELAYED_WORK(&chip->fast_gpio_err_load_trigger_work, oplus_chg_track_fast_gpio_err_load_trigger_work);
 	INIT_DELAYED_WORK(&chip->cool_down_match_err_load_trigger_work,
@@ -14335,10 +14337,16 @@ static int oplus_tbatt_power_off_kthread(void *arg)
 
 	while (!kthread_should_stop()) {
 		schedule_timeout_interruptible(round_jiffies_relative(msecs_to_jiffies(5 * 1000)));
+		if (kthread_should_stop())
+			break;
 		if (!tbatt_pwroff_enable) {
 			emergency_count = 0;
 			over_temp_count = 0;
-			wait_event_interruptible(oplus_tbatt_pwroff_wq, tbatt_pwroff_enable == 1);
+			if (wait_event_interruptible(oplus_tbatt_pwroff_wq,
+				tbatt_pwroff_enable == 1 || kthread_should_stop()))
+				continue;
+			if (kthread_should_stop())
+				break;
 		}
 		if (oplus_chg_get_voocphy_support() == NO_VOOCPHY && oplus_vooc_get_fastchg_started() == true) {
 			batt_temp = oplus_gauge_get_prev_batt_temperature();
@@ -14390,13 +14398,26 @@ int oplus_tbatt_power_off_task_init(struct oplus_chg_chip *chip)
 		return -1;
 	}
 	chip->tbatt_pwroff_task = kthread_create(oplus_tbatt_power_off_kthread, chip, "tbatt_pwroff");
-	if (chip->tbatt_pwroff_task) {
-		wake_up_process(chip->tbatt_pwroff_task);
-	} else {
-		chg_err("ERROR: chip->tbatt_pwroff_task creat fail\n");
-		return -1;
+	if (IS_ERR(chip->tbatt_pwroff_task)) {
+		int rc = PTR_ERR(chip->tbatt_pwroff_task);
+
+		chip->tbatt_pwroff_task = NULL;
+		chg_err("failed to create battery temperature thread: %d\n", rc);
+		return rc;
 	}
+	get_task_struct(chip->tbatt_pwroff_task);
+	wake_up_process(chip->tbatt_pwroff_task);
 	return 0;
+}
+
+void oplus_tbatt_power_off_task_stop(struct oplus_chg_chip *chip)
+{
+	if (!chip || !chip->tbatt_pwroff_task)
+		return;
+
+	kthread_stop(chip->tbatt_pwroff_task);
+	put_task_struct(chip->tbatt_pwroff_task);
+	chip->tbatt_pwroff_task = NULL;
 }
 
 void oplus_tbatt_power_off_task_wakeup(void)

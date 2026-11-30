@@ -681,6 +681,8 @@ struct smb_charger {
 
 	int ccdetect_gpio;
 	int ccdetect_irq;
+	bool ccdetect_irq_registered;
+	bool ccdetect_irq_wake_enabled;
 	struct pinctrl *ccdetect_pinctrl;
 	struct pinctrl_state *ccdetect_active;
 	struct pinctrl_state *ccdetect_sleep;

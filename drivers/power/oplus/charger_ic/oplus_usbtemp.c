@@ -62,7 +62,7 @@ int __attribute__((weak)) qpnp_get_prop_charger_voltage_now(void)
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
 int __attribute__((weak)) oplus_chg_set_dischg_enable(bool en)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 #else
 __attribute__((weak)) int oplus_chg_set_dischg_enable(bool en);
@@ -277,58 +277,143 @@ void oplus_set_usbtemp_wakelock(bool value)
 #endif
 }
 
+static void oplus_usbtemp_recovery_awake(struct oplus_chg_chip *chip,
+					 bool alarm, bool awake)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 9, 0)
+	struct wakeup_source *ws;
+
+	ws = alarm ? chip->usbtemp_alarm_ws : chip->usbtemp_direct_ws;
+	if (ws) {
+		if (awake)
+			__pm_stay_awake(ws);
+		else
+			__pm_relax(ws);
+		return;
+	}
+#endif
+	oplus_set_usbtemp_wakelock(awake);
+}
+
+static DEFINE_MUTEX(usbtemp_recovery_lock);
+
+static bool oplus_usbtemp_recovery_ready(struct oplus_chg_chip *chip)
+{
+	if (READ_ONCE(chip->usbtemp_recovery_stopping))
+		return false;
+
+	if (!chip->chg_ops || !chip->chg_ops->get_usbtemp_volt)
+		return false;
+
+	chip->usbtemp_sample_l_valid = false;
+	chip->usbtemp_sample_r_valid = false;
+
+	get_usb_temp(chip);
+
+	return chip->usbtemp_sample_l_valid &&
+	       chip->usbtemp_sample_r_valid &&
+	       chip->usb_temp_l < USB_55C &&
+	       chip->usb_temp_r < USB_55C;
+}
+
+
+static int oplus_usbtemp_restore_hardware(struct oplus_chg_chip *chip)
+{
+	int rc;
+#ifndef CONFIG_OPLUS_CHARGER_MTK
+	struct smb_charger *chg = &chip->pmic_spmi.smb5_chip->chg;
+#endif
+
+	if (READ_ONCE(chip->usbtemp_recovery_stopping))
+		return -ESHUTDOWN;
+
+#ifndef CONFIG_OPLUS_CHARGER_MTK
+	mutex_lock(&chg->pinctrl_mutex);
+#endif
+	if (chip->usbtemp_dischg_by_pmic) {
+		rc = oplus_chg_set_dischg_enable(false);
+	} else if (IS_ERR_OR_NULL(chip->normalchg_gpio.pinctrl) ||
+		   IS_ERR_OR_NULL(chip->normalchg_gpio.dischg_disable)) {
+		rc = -ENODEV;
+	} else {
+		rc = pinctrl_select_state(chip->normalchg_gpio.pinctrl,
+					 chip->normalchg_gpio.dischg_disable);
+	}
+#ifndef CONFIG_OPLUS_CHARGER_MTK
+	mutex_unlock(&chg->pinctrl_mutex);
+#endif
+
+	if (rc) {
+		chg_err("USB temperature discharge disable failed: %d\\n", rc);
+		return rc;
+	}
+
+	if (chip->chg_ops->really_suspend_charger)
+		chip->chg_ops->really_suspend_charger(false);
+
+	oplus_clear_usb_temp_high(chip);
+	chip->dischg_flag = false;
+	chip->usbtemp_timer_stage = OPLUS_USBTEMP_TIMER_STAGE0;
+
+	chg_err("USB temperature discharge recovery complete\\n");
+	return 0;
+}
+
 void oplus_usbtemp_recover_func(struct oplus_chg_chip *chip)
 {
 	int level;
 	int count_time = 0;
 
-#ifndef CONFIG_OPLUS_CHARGER_MTK
-	struct smb_charger *chg = NULL;
-	chg = &chip->pmic_spmi.smb5_chip->chg;
-#endif
+	mutex_lock(&usbtemp_recovery_lock);
+
+	if (READ_ONCE(chip->usbtemp_recovery_stopping))
+		goto unlock;
+
 	if (gpio_is_valid(chip->normalchg_gpio.dischg_gpio)) {
 		level = gpio_get_value(chip->normalchg_gpio.dischg_gpio);
 	} else if (chip->usbtemp_dischg_by_pmic) {
 		/* The method controlled by pmic pin can not read status, the level is always one. */
 		level = 1;
 	} else {
-		return;
+		goto unlock;
 	}
 
 	if (level == 1) {
-		oplus_set_usbtemp_wakelock(true);
-		do {
-			get_usb_temp(chip);
-			pr_err("[OPLUS_USBTEMP] recovering......");
+		oplus_usbtemp_recovery_awake(chip, false, true);
+		while (count_time < 30) {
+			if (READ_ONCE(chip->usbtemp_recovery_stopping))
+				goto relax;
+
+			mutex_unlock(&usbtemp_recovery_lock);
 			msleep(2000);
+			mutex_lock(&usbtemp_recovery_lock);
+
+			if (READ_ONCE(chip->usbtemp_recovery_stopping))
+				goto relax;
+
+			if (!(chip->usb_status & USB_TEMP_HIGH))
+				goto relax;
+
+			if (oplus_usbtemp_recovery_ready(chip))
+				break;
+
 			count_time++;
-		} while (!(((chip->usb_temp_r < USB_55C || chip->usb_temp_r == USB_100C) &&
-			    (chip->usb_temp_l < USB_55C || chip->usb_temp_l == USB_100C)) ||
-			   count_time == 30));
-		oplus_set_usbtemp_wakelock(false);
+		}
+
+		if (READ_ONCE(chip->usbtemp_recovery_stopping))
+			goto relax;
+
 		if (count_time == 30) {
 			pr_err("[OPLUS_USBTEMP] temp still high");
 		} else {
-			chip->dischg_flag = false;
-			chg_err("dischg disable...[%d]\n", chip->usbtemp_volt);
-			if (chip->chg_ops->really_suspend_charger)
-				chip->chg_ops->really_suspend_charger(false);
-			oplus_clear_usb_temp_high(chip);
-#ifndef CONFIG_OPLUS_CHARGER_MTK
-			mutex_lock(&chg->pinctrl_mutex);
-#endif
-			if (chip->usbtemp_dischg_by_pmic) {
-				oplus_chg_set_dischg_enable(false);
-			} else {
-				pinctrl_select_state(chip->normalchg_gpio.pinctrl, chip->normalchg_gpio.dischg_disable);
-			}
-#ifndef CONFIG_OPLUS_CHARGER_MTK
-			mutex_unlock(&chg->pinctrl_mutex);
-#endif
-			pr_err("[OPLUS_USBTEMP] usbtemp recover");
+			if (oplus_usbtemp_restore_hardware(chip))
+				goto relax;
 		}
+relax:
+		oplus_usbtemp_recovery_awake(chip, false, false);
 	}
-	return;
+unlock:
+	mutex_unlock(&usbtemp_recovery_lock);
 }
 
 EXPORT_SYMBOL(oplus_usbtemp_recover_func);
@@ -336,10 +421,15 @@ EXPORT_SYMBOL(oplus_usbtemp_recover_func);
 static void usbtemp_restart_work(struct work_struct *work)
 {
 	struct oplus_chg_chip *chip = container_of(work, struct oplus_chg_chip, usbtemp_restart_work);
-#ifndef CONFIG_OPLUS_CHARGER_MTK
-	struct smb_charger *chg = &chip->pmic_spmi.smb5_chip->chg;
-#endif
 	int level = 0;
+
+	mutex_lock(&usbtemp_recovery_lock);
+
+	if (READ_ONCE(chip->usbtemp_recovery_stopping))
+		goto done;
+
+	if (!(chip->usb_status & USB_TEMP_HIGH))
+		goto done;
 
 	if (gpio_is_valid(chip->normalchg_gpio.dischg_gpio)) {
 		level = gpio_get_value(chip->normalchg_gpio.dischg_gpio);
@@ -368,7 +458,18 @@ static void usbtemp_restart_work(struct work_struct *work)
 		}
 		goto done;
 	case OPLUS_USBTEMP_TIMER_STAGE1:
-		chip->usbtemp_timer_stage = OPLUS_USBTEMP_TIMER_STAGE0;
+		if (!oplus_usbtemp_recovery_ready(chip)) {
+			if (!READ_ONCE(chip->usbtemp_recovery_stopping) &&
+			    alarmtimer_get_rtcdev())
+				alarm_start_relative(
+					&chip->usbtemp_alarm_timer,
+					ms_to_ktime(10000));
+			goto done;
+		}
+
+		if (READ_ONCE(chip->usbtemp_recovery_stopping))
+			goto done;
+
 		chg_err("stage1, set vbus_short output low\n");
 		break;
 	default:
@@ -376,30 +477,16 @@ static void usbtemp_restart_work(struct work_struct *work)
 		goto done;
 	}
 
-	if (level == 1) {
-		chip->dischg_flag = false;
-		chg_err("dischg disable...\n");
-		if (chip->chg_ops->really_suspend_charger)
-			chip->chg_ops->really_suspend_charger(false);
-		oplus_clear_usb_temp_high(chip);
-
-#ifndef CONFIG_OPLUS_CHARGER_MTK
-		mutex_lock(&chg->pinctrl_mutex);
-#endif
-		if (chip->usbtemp_dischg_by_pmic) {
-			oplus_chg_set_dischg_enable(false);
-		} else {
-			pinctrl_select_state(chip->normalchg_gpio.pinctrl, chip->normalchg_gpio.dischg_disable);
-		}
-
-#ifndef CONFIG_OPLUS_CHARGER_MTK
-		mutex_unlock(&chg->pinctrl_mutex);
-#endif
-		chg_err("usbtemp recover");
+	if (level == 1 && oplus_usbtemp_restore_hardware(chip)) {
+		if (!READ_ONCE(chip->usbtemp_recovery_stopping) &&
+		    alarmtimer_get_rtcdev())
+			alarm_start_relative(&chip->usbtemp_alarm_timer,
+					     ms_to_ktime(10000));
 	}
 
 done:
-	oplus_set_usbtemp_wakelock(false);
+	oplus_usbtemp_recovery_awake(chip, true, false);
+	mutex_unlock(&usbtemp_recovery_lock);
 }
 
 enum alarmtimer_restart usbtemp_alarm_timer_func(struct alarm *alarm, ktime_t now)
@@ -407,8 +494,11 @@ enum alarmtimer_restart usbtemp_alarm_timer_func(struct alarm *alarm, ktime_t no
 	struct oplus_chg_chip *chip = container_of(alarm, struct oplus_chg_chip, usbtemp_alarm_timer);
 	;
 
+	if (READ_ONCE(chip->usbtemp_recovery_stopping))
+		return ALARMTIMER_NORESTART;
+
 	chg_err("timer is up now.\n");
-	oplus_set_usbtemp_wakelock(true);
+	oplus_usbtemp_recovery_awake(chip, true, true);
 	schedule_work(&chip->usbtemp_restart_work);
 
 	return ALARMTIMER_NORESTART;
@@ -503,7 +593,9 @@ static int oplus_chg_track_upload_usbtemp_info(struct oplus_chg_chip *chip, int 
 	index += scnprintf(&(chip->usbtemp_load_trigger.crux_info[index]), OPLUS_CHG_TRACK_CURX_INFO_LEN - index, "%s",
 			  power_info);
 
-	schedule_delayed_work(&chip->usbtemp_load_trigger_work, 0);
+	if (chip->usbtemp_tracking_initialized &&
+	    !READ_ONCE(chip->usbtemp_recovery_stopping))
+		schedule_delayed_work(&chip->usbtemp_load_trigger_work, 0);
 	pr_info("%s\n", chip->usbtemp_load_trigger.crux_info);
 
 	return 0;
@@ -511,6 +603,10 @@ static int oplus_chg_track_upload_usbtemp_info(struct oplus_chg_chip *chip, int 
 
 static void oplus_usbtemp_set_recover(struct oplus_chg_chip *chip)
 {
+	if (!chip->usbtemp_alarm_initialized ||
+	    READ_ONCE(chip->usbtemp_recovery_stopping))
+		return;
+
 	if (alarmtimer_get_rtcdev()) {
 		chip->usbtemp_timer_stage = OPLUS_USBTEMP_TIMER_STAGE0;
 		alarm_start_relative(&chip->usbtemp_alarm_timer, ms_to_ktime(USBTEMP_CC_RECOVER_INTERVAL));
@@ -626,13 +722,13 @@ int oplus_usbtemp_monitor_common(void *data)
 	struct smb_charger *chg = NULL;
 	chg = &chip->pmic_spmi.smb5_chip->chg;
 #endif
-	if (alarmtimer_get_rtcdev()) {
-		alarm_init(&chip->usbtemp_alarm_timer, ALARM_REALTIME, usbtemp_alarm_timer_func);
-		INIT_WORK(&chip->usbtemp_restart_work, usbtemp_restart_work);
-		chip->usbtemp_timer_stage = OPLUS_USBTEMP_TIMER_STAGE0;
-	} else {
+	alarm_init(&chip->usbtemp_alarm_timer, ALARM_REALTIME, usbtemp_alarm_timer_func);
+	INIT_WORK(&chip->usbtemp_restart_work, usbtemp_restart_work);
+	chip->usbtemp_timer_stage = OPLUS_USBTEMP_TIMER_STAGE0;
+	chip->usbtemp_alarm_initialized = true;
+
+	if (!alarmtimer_get_rtcdev())
 		chg_err("Failed to get soc alarm-timer");
-	}
 
 	if (chip->usbtemp_max_temp_thr <= 0) {
 		chip->usbtemp_max_temp_thr = USB_57C;
@@ -654,11 +750,20 @@ int oplus_usbtemp_monitor_common(void *data)
 			pr_err("[oplus_usbtemp_monitor_main]:condition pointer is NULL");
 			return 0;
 		}
+		mutex_lock(&usbtemp_recovery_lock);
+
+		if (kthread_should_stop() ||
+		    READ_ONCE(chip->usbtemp_recovery_stopping)) {
+			mutex_unlock(&usbtemp_recovery_lock);
+			return 0;
+		}
+
 		if (chip->dischg_flag == true) {
 			goto dischg;
 		}
 		if (chip->chg_ops->get_usbtemp_volt == NULL) {
 			pr_err("[oplus_usbtemp_monitor_main]:get_usbtemp_volt is NULL");
+			mutex_unlock(&usbtemp_recovery_lock);
 			return 0;
 		}
 		get_usb_temp(chip);
@@ -824,6 +929,7 @@ int oplus_usbtemp_monitor_common(void *data)
 							    last_usb_temp_r, batt_current);
 			chip->debug_force_usbtemp_trigger = 0;
 		}
+		mutex_unlock(&usbtemp_recovery_lock);
 		msleep(delay);
 		if (usbtemp_debug & OPEN_LOG_BIT) {
 			pr_err("usbtemp: delay %d", delay);
@@ -1323,13 +1429,13 @@ int oplus_usbtemp_monitor_common_new_method(void *data)
 	chg = &chip->pmic_spmi.smb5_chip->chg;
 #endif
 
-	if (alarmtimer_get_rtcdev()) {
-		alarm_init(&chip->usbtemp_alarm_timer, ALARM_REALTIME, usbtemp_alarm_timer_func);
-		INIT_WORK(&chip->usbtemp_restart_work, usbtemp_restart_work);
-		chip->usbtemp_timer_stage = OPLUS_USBTEMP_TIMER_STAGE0;
-	} else {
+	alarm_init(&chip->usbtemp_alarm_timer, ALARM_REALTIME, usbtemp_alarm_timer_func);
+	INIT_WORK(&chip->usbtemp_restart_work, usbtemp_restart_work);
+	chip->usbtemp_timer_stage = OPLUS_USBTEMP_TIMER_STAGE0;
+	chip->usbtemp_alarm_initialized = true;
+
+	if (!alarmtimer_get_rtcdev())
 		chg_err("Failed to get soc alarm-timer");
-	}
 
 	if (chip->usbtemp_max_temp_thr <= 0) {
 		chip->usbtemp_max_temp_thr = USB_57C;
@@ -1351,11 +1457,20 @@ int oplus_usbtemp_monitor_common_new_method(void *data)
 			pr_err("[oplus_usbtemp_monitor_common_new_method]:condition pointer is NULL");
 			return 0;
 		}
+		mutex_lock(&usbtemp_recovery_lock);
+
+		if (kthread_should_stop() ||
+		    READ_ONCE(chip->usbtemp_recovery_stopping)) {
+			mutex_unlock(&usbtemp_recovery_lock);
+			return 0;
+		}
+
 		if (chip->dischg_flag == true) {
 			goto dischg;
 		}
 		if (chip->chg_ops->get_usbtemp_volt == NULL) {
 			pr_err("[oplus_usbtemp_monitor_common_new_method]:get_usbtemp_volt is NULL");
+			mutex_unlock(&usbtemp_recovery_lock);
 			return 0;
 		}
 		get_usb_temp(chip);
@@ -1526,6 +1641,7 @@ int oplus_usbtemp_monitor_common_new_method(void *data)
 							    last_usb_temp_r, batt_current);
 			chip->debug_force_usbtemp_trigger = 0;
 		}
+		mutex_unlock(&usbtemp_recovery_lock);
 		msleep(delay);
 		chip->usbtemp_pre_batt_current = batt_current;
 		if (chip->usbtemp_pre_batt_current > OPLUS_USBTEMP_HIGH_CURR_THRD) {
