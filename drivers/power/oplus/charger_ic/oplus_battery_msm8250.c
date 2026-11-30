@@ -10997,6 +10997,7 @@ void oplus_wake_up_usbtemp_thread(void)
 		rc = smblib_read(chg, ADC_CHECK_HIGH_LEVEL_3, &val);
 		if (rc < 0) {
 			dev_err(chg->dev, "Couldn't configure 0x3546 rc=%d\n", rc);
+			return;
 		}
 		if (val != 0) {
 			rc = smblib_masked_write(chg, ADC_CHECK_HIGH_LEVEL_3, BIT(7), 0);
