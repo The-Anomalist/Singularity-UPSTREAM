@@ -7,6 +7,9 @@
 #define __RPM_INTERNAL_H__
 
 #include <linux/bitmap.h>
+#include <linux/refcount.h>
+#include <linux/completion.h>
+#include <linux/workqueue.h>
 #include <soc/qcom/tcs.h>
 
 #define TCS_TYPE_NR			4
@@ -60,6 +63,10 @@ struct rpmh_request {
 	const struct device *dev;
 	int err;
 	bool needs_free;
+	refcount_t refs;
+	struct work_struct release_work;
+	struct completion done;
+	struct batch_cache_req *batch;
 };
 
 /**

@@ -100,16 +100,29 @@ static void write_tcs_reg(struct rsc_drv *drv, int reg, int tcs_id, u32 data)
 	writel_relaxed(data, drv->tcs_base + reg + RSC_DRV_TCS_OFFSET * tcs_id);
 }
 
-static void write_tcs_reg_sync(struct rsc_drv *drv, int reg, int tcs_id,
-			       u32 data)
+#define TCS_REG_SYNC_TIMEOUT_US 1000
+
+static int write_tcs_reg_sync(struct rsc_drv *drv, int reg, int tcs_id,
+			      u32 data)
 {
-	writel(data, drv->tcs_base + reg + RSC_DRV_TCS_OFFSET * tcs_id);
-	for (;;) {
-		if (data == readl(drv->tcs_base + reg +
-				  RSC_DRV_TCS_OFFSET * tcs_id))
-			break;
+	void __iomem *addr;
+	unsigned int retry;
+
+	addr = drv->tcs_base + reg + RSC_DRV_TCS_OFFSET * tcs_id;
+	writel(data, addr);
+
+	for (retry = 0; retry < TCS_REG_SYNC_TIMEOUT_US; retry++) {
+		if (data == readl(addr))
+			return 0;
 		udelay(1);
 	}
+
+	if (data == readl(addr))
+		return 0;
+
+	pr_err_ratelimited("DRV:%s TCS:%d register:%#x sync timeout\n",
+			   drv->name, tcs_id, reg);
+	return -ETIMEDOUT;
 }
 
 static bool tcs_is_free(struct rsc_drv *drv, int tcs_id)
@@ -124,12 +137,13 @@ static struct tcs_group *get_tcs_of_type(struct rsc_drv *drv, int type)
 
 static int tcs_invalidate(struct rsc_drv *drv, int type)
 {
+	unsigned long flags;
 	int m, ret = 0;
 	struct tcs_group *tcs;
 
 	tcs = get_tcs_of_type(drv, type);
 
-	spin_lock(&drv->lock);
+	spin_lock_irqsave(&drv->lock, flags);
 	if (bitmap_empty(tcs->slots, MAX_TCS_SLOTS))
 		goto done;
 
@@ -138,13 +152,21 @@ static int tcs_invalidate(struct rsc_drv *drv, int type)
 			ret = -EAGAIN;
 			goto done;
 		}
-		write_tcs_reg_sync(drv, RSC_DRV_CMD_ENABLE, m, 0);
-		write_tcs_reg_sync(drv, RSC_DRV_CMD_WAIT_FOR_CMPL, m, 0);
+	}
+
+	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
+		ret = write_tcs_reg_sync(drv, RSC_DRV_CMD_ENABLE, m, 0);
+		if (ret)
+			goto done;
+
+		ret = write_tcs_reg_sync(drv, RSC_DRV_CMD_WAIT_FOR_CMPL, m, 0);
+		if (ret)
+			goto done;
 	}
 	bitmap_zero(tcs->slots, MAX_TCS_SLOTS);
 
 done:
-	spin_unlock(&drv->lock);
+	spin_unlock_irqrestore(&drv->lock, flags);
 	return ret;
 }
 
@@ -196,6 +218,9 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
 	if (msg->state == RPMH_ACTIVE_ONLY_STATE && !tcs->num_tcs) {
 		tcs = get_tcs_of_type(drv, WAKE_TCS);
 		if (tcs->num_tcs) {
+			spin_lock(&drv->client.cache_lock);
+			drv->client.dirty = true;
+			spin_unlock(&drv->client.cache_lock);
 			ret = rpmh_rsc_invalidate(drv);
 			if (ret)
 				return ERR_PTR(ret);
@@ -220,9 +245,10 @@ static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
 	return NULL;
 }
 
-static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
+static int __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
 {
 	u32 enable;
+	int ret;
 
 	/*
 	 * HW req: Clear the DRV_CONTROL and enable TCS again
@@ -231,18 +257,28 @@ static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
 	 */
 	enable = read_tcs_reg(drv, RSC_DRV_CONTROL, tcs_id, 0);
 	enable &= ~TCS_AMC_MODE_TRIGGER;
-	write_tcs_reg_sync(drv, RSC_DRV_CONTROL, tcs_id, enable);
+	ret = write_tcs_reg_sync(drv, RSC_DRV_CONTROL, tcs_id, enable);
+	if (ret)
+		return ret;
+
 	enable &= ~TCS_AMC_MODE_ENABLE;
-	write_tcs_reg_sync(drv, RSC_DRV_CONTROL, tcs_id, enable);
+	ret = write_tcs_reg_sync(drv, RSC_DRV_CONTROL, tcs_id, enable);
+	if (ret)
+		return ret;
 
 	if (trigger) {
 		/* Enable the AMC mode on the TCS and then trigger the TCS */
 		enable = TCS_AMC_MODE_ENABLE;
-		write_tcs_reg_sync(drv, RSC_DRV_CONTROL, tcs_id, enable);
+		ret = write_tcs_reg_sync(drv, RSC_DRV_CONTROL, tcs_id, enable);
+		if (ret)
+			return ret;
+
 		enable |= TCS_AMC_MODE_TRIGGER;
 		write_tcs_reg(drv, RSC_DRV_CONTROL, tcs_id, enable);
 		ipc_log_string(drv->ipc_log_ctx, "TCS trigger: m=%d", tcs_id);
 	}
+
+	return 0;
 }
 
 static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
@@ -263,18 +299,34 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
 static irqreturn_t tcs_tx_done(int irq, void *p)
 {
 	struct rsc_drv *drv = p;
-	int i, j, err = 0;
-	unsigned long irq_status;
+	int i, j, k, err = 0;
+	int reset_ret;
+	unsigned long irq_status, flags;
 	const struct tcs_request *req;
 	struct tcs_cmd *cmd;
 
 	irq_status = read_tcs_reg(drv, RSC_DRV_IRQ_STATUS, 0, 0);
 
 	for_each_set_bit(i, &irq_status, BITS_PER_LONG) {
+		spin_lock_irqsave(&drv->lock, flags);
+		if (!(read_tcs_reg(drv, RSC_DRV_IRQ_STATUS, 0, 0) & BIT(i))) {
+			spin_unlock_irqrestore(&drv->lock, flags);
+			continue;
+		}
+
+		if (i >= drv->num_tcs || tcs_is_free(drv, i)) {
+			write_tcs_reg(drv, RSC_DRV_IRQ_CLEAR, 0, BIT(i));
+			spin_unlock_irqrestore(&drv->lock, flags);
+			continue;
+		}
+
 		req = get_req_from_tcs(drv, i);
 		if (!req) {
-			WARN_ON(1);
-			goto skip;
+			enable_tcs_irq(drv, i, false);
+			write_tcs_reg(drv, RSC_DRV_IRQ_CLEAR, 0, BIT(i));
+			WARN_ON_ONCE(1);
+			spin_unlock_irqrestore(&drv->lock, flags);
+			continue;
 		}
 
 		err = 0;
@@ -299,13 +351,17 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 		/* Clear AMC trigger & enable modes and
 		 * disable interrupt for this TCS
 		 */
-		__tcs_set_trigger(drv, i, false);
-skip:
-		/* Reclaim the TCS */
-		write_tcs_reg(drv, RSC_DRV_CMD_ENABLE, i, 0);
-		write_tcs_reg(drv, RSC_DRV_CMD_WAIT_FOR_CMPL, i, 0);
+		reset_ret = __tcs_set_trigger(drv, i, false);
+		if (reset_ret) {
+			err = reset_ret;
+			enable_tcs_irq(drv, i, false);
+			pr_err_ratelimited("DRV:%s quarantined completed TCS:%d\n",
+					   drv->name, i);
+		} else {
+			write_tcs_reg(drv, RSC_DRV_CMD_ENABLE, i, 0);
+			write_tcs_reg(drv, RSC_DRV_CMD_WAIT_FOR_CMPL, i, 0);
+		}
 		write_tcs_reg(drv, RSC_DRV_IRQ_CLEAR, 0, BIT(i));
-		clear_bit(i, drv->tcs_in_use);
 		/*
 		 * Disable interrupt for WAKE TCS to avoid being
 		 * spammed with interrupts coming when the solver
@@ -313,8 +369,20 @@ skip:
 		 */
 		if (!drv->tcs[ACTIVE_TCS].num_tcs)
 			enable_tcs_irq(drv, i, false);
-		if (req)
-			rpmh_tx_done(req, err);
+		for (k = 0; k < TCS_TYPE_NR; k++) {
+			struct tcs_group *tcs = &drv->tcs[k];
+
+			if (tcs->mask & BIT(i)) {
+				tcs->req[i - tcs->offset] = NULL;
+				break;
+			}
+		}
+
+		if (!reset_ret)
+			clear_bit(i, drv->tcs_in_use);
+
+		spin_unlock_irqrestore(&drv->lock, flags);
+		rpmh_tx_done(req, err);
 	}
 
 	return IRQ_HANDLED;
@@ -338,7 +406,9 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 	for (i = 0, j = cmd_id; i < msg->num_cmds; i++, j++) {
 		cmd = &msg->cmds[i];
 		cmd_enable |= BIT(j);
-		cmd_complete |= cmd->wait << j;
+		cmd_complete &= ~BIT(j);
+		if (cmd->wait)
+			cmd_complete |= BIT(j);
 		msgid = cmd_msgid;
 		msgid |= cmd->wait ? CMD_MSGID_RESP_REQ : 0;
 
@@ -371,7 +441,7 @@ static int check_for_req_inflight(struct rsc_drv *drv, struct tcs_group *tcs,
 
 		curr_enabled = read_tcs_reg(drv, RSC_DRV_CMD_ENABLE, tcs_id, 0);
 
-		for_each_set_bit(j, &curr_enabled, MAX_CMDS_PER_TCS) {
+		for_each_set_bit(j, &curr_enabled, tcs->ncpt) {
 			addr = read_tcs_reg(drv, RSC_DRV_CMD_ADDR, tcs_id, j);
 			for (k = 0; k < msg->num_cmds; k++) {
 				if (addr == msg->cmds[k].addr)
@@ -397,6 +467,7 @@ static int find_free_tcs(struct tcs_group *tcs)
 
 static int tcs_write(struct rsc_drv *drv, const struct tcs_request *msg)
 {
+	unsigned long flags;
 	struct tcs_group *tcs;
 	int tcs_id;
 	int ret;
@@ -405,7 +476,12 @@ static int tcs_write(struct rsc_drv *drv, const struct tcs_request *msg)
 	if (IS_ERR(tcs))
 		return PTR_ERR(tcs);
 
-	spin_lock(&drv->lock);
+	if (!tcs->num_tcs)
+		return -ENODEV;
+	if (msg->num_cmds > tcs->ncpt)
+		return -EINVAL;
+
+	spin_lock_irqsave(&drv->lock, flags);
 	if (msg->state == RPMH_ACTIVE_ONLY_STATE && drv->in_solver_mode) {
 		ret = -EINVAL;
 		goto done_write;
@@ -431,10 +507,21 @@ static int tcs_write(struct rsc_drv *drv, const struct tcs_request *msg)
 		enable_tcs_irq(drv, tcs_id, true);
 
 	__tcs_buffer_write(drv, tcs_id, 0, msg);
-	__tcs_set_trigger(drv, tcs_id, true);
+	ret = __tcs_set_trigger(drv, tcs_id, true);
+	if (ret) {
+		/*
+		 * No new trigger was issued. Keep the TCS reserved
+		 * because its hardware state could not be verified.
+		 */
+		enable_tcs_irq(drv, tcs_id, false);
+		write_tcs_reg(drv, RSC_DRV_IRQ_CLEAR, 0, BIT(tcs_id));
+		tcs->req[tcs_id - tcs->offset] = NULL;
+		pr_err_ratelimited("DRV:%s quarantined TCS:%d\n",
+				   drv->name, tcs_id);
+	}
 
 done_write:
-	spin_unlock(&drv->lock);
+	spin_unlock_irqrestore(&drv->lock, flags);
 	return ret;
 }
 
@@ -470,6 +557,8 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 	do {
 		ret = tcs_write(drv, msg);
 		if (ret == -EBUSY) {
+			if (in_atomic() || irqs_disabled())
+				return -EBUSY;
 			pr_info_ratelimited("DRV:%s TCS Busy, retrying RPMH message send: addr=%#x\n",
 					    drv->name, msg->cmds[0].addr);
 			if (ktime_to_us(ktime_sub(ktime_get(), start)) > timeout_us) {
@@ -501,13 +590,16 @@ static int find_match(const struct tcs_group *tcs, const struct tcs_cmd *cmd,
 	int i, j;
 
 	/* Check for already cached commands */
-	for_each_set_bit(i, tcs->slots, MAX_TCS_SLOTS) {
+	for_each_set_bit(i, tcs->slots,
+			 tcs->num_tcs * tcs->ncpt) {
 		if (tcs->cmd_cache[i] != cmd[0].addr)
 			continue;
-		if (i + len >= tcs->num_tcs * tcs->ncpt)
+		if (i + len > tcs->num_tcs * tcs->ncpt ||
+		    i % tcs->ncpt + len > tcs->ncpt)
 			goto seq_err;
 		for (j = 0; j < len; j++) {
-			if (tcs->cmd_cache[i + j] != cmd[j].addr)
+			if (!test_bit(i + j, tcs->slots) ||
+			    tcs->cmd_cache[i + j] != cmd[j].addr)
 				goto seq_err;
 		}
 		return i;
@@ -524,18 +616,22 @@ static int find_slots(struct tcs_group *tcs, const struct tcs_request *msg,
 		      int *tcs_id, int *cmd_id)
 {
 	int slot, offset;
+	int total_slots = tcs->num_tcs * tcs->ncpt;
 	int i = 0;
 
 	/* Find if we already have the msg in our TCS */
 	slot = find_match(tcs, msg->cmds, msg->num_cmds);
 	if (slot >= 0)
 		goto copy_data;
+	if (slot != -ENODATA)
+		return slot;
 
 	/* Do over, until we can fit the full payload in a TCS */
 	do {
-		slot = bitmap_find_next_zero_area(tcs->slots, MAX_TCS_SLOTS,
+		slot = bitmap_find_next_zero_area(tcs->slots, total_slots,
 						  i, msg->num_cmds, 0);
-		if (slot >= tcs->num_tcs * tcs->ncpt)
+		if (slot >= total_slots ||
+		    msg->num_cmds > total_slots - slot)
 			return -ENOMEM;
 		i += tcs->ncpt;
 	} while (slot + msg->num_cmds - 1 >= i);
@@ -555,6 +651,7 @@ copy_data:
 
 static int tcs_ctrl_write(struct rsc_drv *drv, const struct tcs_request *msg)
 {
+	unsigned long flags;
 	struct tcs_group *tcs;
 	int tcs_id = 0, cmd_id = 0;
 	int ret;
@@ -563,12 +660,17 @@ static int tcs_ctrl_write(struct rsc_drv *drv, const struct tcs_request *msg)
 	if (IS_ERR(tcs))
 		return PTR_ERR(tcs);
 
-	spin_lock(&drv->lock);
+	if (!tcs->num_tcs)
+		return -ENODEV;
+	if (msg->num_cmds > tcs->ncpt)
+		return -EINVAL;
+
+	spin_lock_irqsave(&drv->lock, flags);
 	/* find the TCS id and the command in the TCS to write to */
 	ret = find_slots(tcs, msg, &tcs_id, &cmd_id);
 	if (!ret)
 		__tcs_buffer_write(drv, tcs_id, cmd_id, msg);
-	spin_unlock(&drv->lock);
+	spin_unlock_irqrestore(&drv->lock, flags);
 
 	return ret;
 }
@@ -582,6 +684,7 @@ static int tcs_ctrl_write(struct rsc_drv *drv, const struct tcs_request *msg)
  */
 void rpmh_rsc_mode_solver_set(struct rsc_drv *drv, bool enable)
 {
+	unsigned long flags;
 	int m;
 	struct tcs_group *tcs = get_tcs_of_type(drv, ACTIVE_TCS);
 
@@ -594,15 +697,15 @@ void rpmh_rsc_mode_solver_set(struct rsc_drv *drv, bool enable)
 	if (!tcs->num_tcs)
 		tcs = get_tcs_of_type(drv, WAKE_TCS);
 again:
-	spin_lock(&drv->lock);
+	spin_lock_irqsave(&drv->lock, flags);
 	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
 		if (!tcs_is_free(drv, m)) {
-			spin_unlock(&drv->lock);
+			spin_unlock_irqrestore(&drv->lock, flags);
 			goto again;
 		}
 	}
 	drv->in_solver_mode = enable;
-	spin_unlock(&drv->lock);
+	spin_unlock_irqrestore(&drv->lock, flags);
 }
 
 /**
@@ -616,6 +719,9 @@ bool rpmh_rsc_ctrlr_is_idle(struct rsc_drv *drv)
 {
 	int m;
 	struct tcs_group *tcs = get_tcs_of_type(drv, ACTIVE_TCS);
+
+	if (!tcs->num_tcs)
+		tcs = get_tcs_of_type(drv, WAKE_TCS);
 
 	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
 		if (!tcs_is_free(drv, m))
@@ -710,7 +816,7 @@ static void print_tcs_info(struct rsc_drv *drv, int tcs_id, unsigned long *accl)
 		tcs_id, sts ? "IDLE" : "BUSY", data,
 		(irq_sts & BIT(tcs_id)) ? "COMPLETED" : "PENDING");
 
-	for_each_set_bit(i, &cmds_enabled, MAX_CMDS_PER_TCS) {
+	for_each_set_bit(i, &cmds_enabled, tcs_grp->ncpt) {
 		addr = read_tcs_reg(drv, RSC_DRV_CMD_ADDR, tcs_id, i);
 		data = read_tcs_reg(drv, RSC_DRV_CMD_DATA, tcs_id, i);
 		msgid = read_tcs_reg(drv, RSC_DRV_CMD_MSGID, tcs_id, i);
@@ -727,50 +833,60 @@ static void print_tcs_info(struct rsc_drv *drv, int tcs_id, unsigned long *accl)
 void rpmh_rsc_debug(struct rsc_drv *drv, struct completion *compl)
 {
 	struct irq_data *rsc_irq_data = irq_get_irq_data(drv->irq);
-	bool irq_sts;
+	bool irq_sts = false;
+	int irq_ret;
 	int i;
 	int busy = 0;
-	unsigned long accl = 0;
+	unsigned long accl = 0, flags;
 	char str[20] = "";
 
 	pr_warn("RSC:%s\n", drv->name);
 
+	spin_lock_irqsave(&drv->lock, flags);
 	for (i = 0; i < drv->num_tcs; i++) {
 		if (!test_bit(i, drv->tcs_in_use))
 			continue;
 		busy++;
 		print_tcs_info(drv, i, &accl);
 	}
+	spin_unlock_irqrestore(&drv->lock, flags);
 
 	if (!rsc_irq_data) {
 		pr_err("No IRQ data for RSC:%s\n", drv->name);
 		return;
 	}
 
-	irq_get_irqchip_state(drv->irq, IRQCHIP_STATE_PENDING, &irq_sts);
-	pr_warn("HW IRQ %lu is %s at GIC\n", rsc_irq_data->hwirq,
-		irq_sts ? "PENDING" : "NOT PENDING");
-	pr_warn("Completion is %s to finish\n",
-		completion_done(compl) ? "PENDING" : "NOT PENDING");
+	irq_ret = irq_get_irqchip_state(drv->irq,
+				       IRQCHIP_STATE_PENDING, &irq_sts);
+	if (irq_ret)
+		pr_warn("HW IRQ %lu state unavailable: %d\n",
+			rsc_irq_data->hwirq, irq_ret);
+	else
+		pr_warn("HW IRQ %lu is %s at GIC\n",
+			rsc_irq_data->hwirq,
+			irq_sts ? "PENDING" : "NOT PENDING");
+	pr_warn("Completion state: %s\n",
+		completion_done(compl) ? "COMPLETE" : "PENDING");
 
 	for_each_set_bit(i, &accl, ARRAY_SIZE(accl_str)) {
 		strlcat(str, accl_str[i], sizeof(str));
 		strlcat(str, " ", sizeof(str));
 	}
 
-	if (busy && !irq_sts)
+	if (!irq_ret && busy && !irq_sts)
 		pr_warn("ERROR:Accelerator(s) { %s } at AOSS did not respond\n",
 			str);
-	else if (irq_sts)
+	else if (!irq_ret && irq_sts)
 		pr_warn("ERROR:Possible lockup in Linux\n");
 
 	/*
-	 * The TCS(s) are busy waiting, we have no way to recover from this.
-	 * If this debug function is called, we assume it's because timeout
-	 * has happened.
-	 * Crash and report.
+	 * Preserve ownership of outstanding requests after a timeout.
+	 * A late completion may still arrive. Do not reclaim busy
+	 * TCSes or terminate the kernel from this diagnostic path.
 	 */
-	BUG_ON(busy);
+	if (busy)
+		pr_err_ratelimited("RSC:%s has %d outstanding or quarantined TCSes\n",
+				   drv->name, busy);
 }
 
 static int rpmh_probe_tcs_config(struct platform_device *pdev,
@@ -800,12 +916,18 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev,
 
 	config = readl_relaxed(drv->base + DRV_PRNT_CHLD_CONFIG);
 
+	if (drv->id > (DRV_NCPT_SHIFT - DRV_NUM_TCS_SHIFT) /
+		      DRV_NUM_TCS_SHIFT)
+		return -EINVAL;
+
 	max_tcs = config;
-	max_tcs &= DRV_NUM_TCS_MASK << (DRV_NUM_TCS_SHIFT * drv->id);
+	max_tcs &= (u32)DRV_NUM_TCS_MASK << (DRV_NUM_TCS_SHIFT * drv->id);
 	max_tcs = max_tcs >> (DRV_NUM_TCS_SHIFT * drv->id);
 
 	ncpt = config & (DRV_NCPT_MASK << DRV_NCPT_SHIFT);
 	ncpt = ncpt >> DRV_NCPT_SHIFT;
+	if (!ncpt || ncpt > MAX_CMDS_PER_TCS)
+		return -EINVAL;
 
 	n = of_property_count_u32_elems(dn, "qcom,tcs-config");
 	if (n != 2 * TCS_TYPE_NR)
@@ -843,7 +965,7 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev,
 		    st + tcs->num_tcs >= BITS_PER_BYTE * sizeof(tcs->mask))
 			return -EINVAL;
 
-		tcs->mask = ((1 << tcs->num_tcs) - 1) << st;
+		tcs->mask = ((1U << tcs->num_tcs) - 1U) << st;
 		tcs->offset = st;
 		st += tcs->num_tcs;
 
