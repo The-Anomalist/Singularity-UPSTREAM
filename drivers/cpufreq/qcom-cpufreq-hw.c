@@ -300,7 +300,7 @@ static u64 qcom_cpufreq_get_cpu_cycle_counter(int cpu)
 
 	if (val < cpu_counter->prev_cycle_counter) {
 		/* Handle counter overflow */
-		cpu_counter->total_cycle_counter += UINT_MAX -
+		cpu_counter->total_cycle_counter += (u64)UINT_MAX + 1 -
 			cpu_counter->prev_cycle_counter + val;
 		cpu_counter->prev_cycle_counter = val;
 	} else {
@@ -413,10 +413,21 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 	bool reuse_curr_freq = false;
 	bool thermal_switch;
 
+	if (!c || !policy->freq_table || !c->lut_max_entries)
+		return -EINVAL;
+
+	if (index >= c->lut_max_entries ||
+	    policy->freq_table[index].frequency == CPUFREQ_ENTRY_INVALID ||
+	    policy->freq_table[index].frequency == CPUFREQ_TABLE_END)
+		return -EINVAL;
+
 	curr_index = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
 	curr_index = min(curr_index, c->lut_max_entries - 1);
 	curr_freq = qcom_cpufreq_hw_resolve_rate(policy, curr_index);
 	programmed_index = qcom_cpufreq_hw_programmed_index(c, policy, index);
+	if (programmed_index >= c->lut_max_entries)
+		return -EINVAL;
+
 	thermal_switch = c->skip_data.skip &&
 		index == c->skip_data.high_temp_index &&
 		(curr_index == c->skip_data.high_temp_index ||
@@ -514,6 +525,9 @@ static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
 		return 0;
 
 	c = policy->driver_data;
+	if (!c || !c->lut_max_entries)
+		return 0;
+
 	actual_freq = qcom_cpufreq_hw_get_actual_rate(c);
 	if (actual_freq)
 		return actual_freq;
@@ -574,7 +588,8 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	policy->driver_data = c;
 	policy->dvfs_possible_from_any_cpu = true;
 
-	em_register_perf_domain(policy->cpus, ret, &em_cb);
+	if (ret > 0)
+		em_register_perf_domain(policy->cpus, ret, &em_cb);
 
 	if (c->dcvsh_irq > 0 && !c->is_irq_requested) {
 		snprintf(c->dcvsh_irq_name, sizeof(c->dcvsh_irq_name),

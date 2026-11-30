@@ -223,6 +223,11 @@ static void sugov_track_cycles(struct sugov_policy *sg_policy,
 		return;
 
 	upto = min(upto, next_ws);
+
+	/* Ignore duplicate or out-of-order accounting timestamps. */
+	if (upto <= sg_policy->last_cyc_update_time)
+		return;
+
 	/* Track cycles in current window */
 	delta_ns = upto - sg_policy->last_cyc_update_time;
 	delta_ns *= prev_freq;
@@ -241,7 +246,7 @@ static void sugov_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 	if (use_pelt())
 		return;
 
-	BUG_ON(curr_ws < last_ws);
+	/* Shared-policy samples may arrive out of window order. */
 	if (curr_ws <= last_ws)
 		return;
 
@@ -266,6 +271,7 @@ static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int cpu;
 	unsigned int prev_freq = sg_policy->next_freq;
+	u64 prev_update_time = sg_policy->last_freq_update_time;
 
 	if (!sugov_update_next_freq(sg_policy, time, next_freq))
 		return;
@@ -275,6 +281,7 @@ static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
 	if (!next_freq) {
 		/* A rejected request must remain eligible for a later retry. */
 		sg_policy->next_freq = prev_freq;
+		sg_policy->last_freq_update_time = prev_update_time;
 		sg_policy->need_freq_update = true;
 		return;
 	}

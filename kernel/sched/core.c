@@ -5965,7 +5965,8 @@ long sched_getaffinity(pid_t pid, struct cpumask *mask)
 	 * isolated CPUs. So exclude isolated CPUs from
 	 * the getaffinity.
 	 */
-	if (!(p->flags & PF_KTHREAD))
+	if (!(p->flags & PF_KTHREAD) &&
+	    !cpumask_subset(mask, cpu_isolated_mask))
 		cpumask_andnot(mask, mask, cpu_isolated_mask);
 
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
