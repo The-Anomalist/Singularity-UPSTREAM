@@ -56,6 +56,7 @@ struct sugov_policy {
 	s64			up_rate_delay_ns;
 	s64			down_rate_delay_ns;
 	unsigned int		next_freq;
+	u64			request_generation;
 	unsigned int		cached_raw_freq;
 	unsigned int		prev_cached_raw_freq;
 
@@ -199,6 +200,7 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 	}
 
 	sg_policy->next_freq = next_freq;
+	sg_policy->request_generation++;
 	sg_policy->last_freq_update_time = time;
 
 	return true;
@@ -207,8 +209,14 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 static unsigned long freq_to_util(struct sugov_policy *sg_policy,
 				  unsigned int freq)
 {
-	return mult_frac(sg_policy->max, freq,
-			 sg_policy->policy->cpuinfo.max_freq);
+	unsigned int max_freq;
+
+	max_freq = READ_ONCE(sg_policy->policy->cpuinfo.max_freq);
+	if (!max_freq)
+		return 0;
+
+	return mult_frac(sg_policy->max,
+			 min(freq, max_freq), max_freq);
 }
 
 #define KHZ 1000
@@ -217,9 +225,10 @@ static void sugov_track_cycles(struct sugov_policy *sg_policy,
 				u64 upto)
 {
 	u64 delta_ns, cycles;
-	u64 next_ws = sg_policy->last_ws + sched_ravg_window;
+	u64 window = READ_ONCE(sched_ravg_window);
+	u64 next_ws = sg_policy->last_ws + window;
 
-	if (use_pelt())
+	if (use_pelt() || !window || !sg_policy->last_ws)
 		return;
 
 	upto = min(upto, next_ws);
@@ -241,6 +250,7 @@ static void sugov_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 				unsigned int prev_freq)
 {
 	u64 last_ws = sg_policy->last_ws;
+	u64 window = READ_ONCE(sched_ravg_window);
 	unsigned int avg_freq;
 
 	if (use_pelt())
@@ -251,14 +261,16 @@ static void sugov_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 		return;
 
 	/* If we skipped some windows */
-	if (curr_ws > (last_ws + sched_ravg_window)) {
+	if (!window || curr_ws - last_ws != window) {
 		avg_freq = prev_freq;
 		/* Reset tracking history */
 		sg_policy->last_cyc_update_time = curr_ws;
 	} else {
 		sugov_track_cycles(sg_policy, prev_freq, curr_ws);
-		avg_freq = sg_policy->curr_cycles;
-		avg_freq /= sched_ravg_window / (NSEC_PER_SEC / KHZ);
+		avg_freq = min_t(u64,
+			sg_policy->policy->cpuinfo.max_freq,
+			div64_u64(sg_policy->curr_cycles *
+				(NSEC_PER_SEC / KHZ), window));
 	}
 	sg_policy->avg_cap = freq_to_util(sg_policy, avg_freq);
 	sg_policy->curr_cycles = 0;
@@ -333,6 +345,11 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int freq = arch_scale_freq_invariant() ?
 				policy->cpuinfo.max_freq : policy->cur;
+
+	if (unlikely(!max)) {
+		sg_policy->need_freq_update = true;
+		return READ_ONCE(policy->cur);
+	}
 
 	freq = map_util_freq(util, freq, max);
 	trace_sugov_next_freq(policy->cpu, util, max, freq);
@@ -729,6 +746,7 @@ static bool sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 	unsigned long nl = sg_cpu->walt_load.nl;
 	unsigned long cpu_util = sg_cpu->util;
 	bool is_hiload;
+	unsigned long avg_cap = sg_policy->avg_cap;
 	unsigned long pl = sg_cpu->walt_load.pl;
 	bool ux_burst = false;
 
@@ -738,12 +756,17 @@ static bool sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 	if (is_rtg_boost)
 		*util = max(*util, sg_policy->rtg_boost_util);
 
-	is_hiload = (cpu_util >= mult_frac(sg_policy->avg_cap,
-					   sg_policy->tunables->hispeed_load,
+	if (!avg_cap)
+		avg_cap = freq_to_util(sg_policy,
+				       sg_policy->policy->cur);
+
+	is_hiload = (cpu_util && avg_cap &&
+		     cpu_util >= mult_frac(avg_cap,
+					   READ_ONCE(sg_policy->tunables->hispeed_load),
 					   100));
 
 	if (is_hiload && !is_migration &&
-	    sg_policy->tunables->hispeed_freq)
+	    sg_policy->hispeed_util)
 		*util = max(*util, sg_policy->hispeed_util);
 
 	/*
@@ -754,7 +777,8 @@ static bool sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 	 * work instead.  map_util_freq() will still select fmax naturally once
 	 * the resulting demand reaches its schedutil tipping point.
 	 */
-	if (is_hiload && nl >= mult_frac(cpu_util,
+	if (is_hiload && cpu_util && nl &&
+	    nl >= mult_frac(cpu_util,
 					 sg_policy->tunables->new_task_ratio, 100)) {
 		*util = max(*util, min(*max, cpu_util + (nl >> 1)));
 		ux_burst = true;
@@ -912,6 +936,8 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		 */
 		j_util = j_sg_cpu->util;
 		j_max = j_sg_cpu->max;
+		if (!j_max)
+			continue;
 		j_util = sugov_iowait_apply(j_sg_cpu, time, j_util, j_max);
 		/* Adjust each CPU before comparing normalized demand.  Applying a
 		 * losing CPU's WALT signals to the running policy maximum mixes its
@@ -990,6 +1016,8 @@ static void sugov_work(struct kthread_work *work)
 	struct sugov_policy *sg_policy = container_of(work, struct sugov_policy, work);
 	unsigned int freq;
 	unsigned long flags;
+	u64 generation;
+	int ret;
 
 	/*
 	 * Hold sg_policy->update_lock shortly to handle the case where:
@@ -1003,6 +1031,7 @@ static void sugov_work(struct kthread_work *work)
 	 */
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	freq = sg_policy->next_freq;
+	generation = sg_policy->request_generation;
 	if (use_pelt())
 		sg_policy->work_in_progress = false;
 	sugov_track_cycles(sg_policy, sg_policy->policy->cur,
@@ -1010,7 +1039,16 @@ static void sugov_work(struct kthread_work *work)
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 
 	mutex_lock(&sg_policy->work_lock);
-	__cpufreq_driver_target(sg_policy->policy, freq, CPUFREQ_RELATION_L);
+	ret = __cpufreq_driver_target(sg_policy->policy, freq,
+				      CPUFREQ_RELATION_L);
+	if (ret) {
+		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+		if (sg_policy->request_generation == generation) {
+			sg_policy->next_freq = READ_ONCE(sg_policy->policy->cur);
+			sg_policy->need_freq_update = true;
+		}
+		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	}
 	mutex_unlock(&sg_policy->work_lock);
 }
 
@@ -1033,14 +1071,10 @@ static inline struct sugov_tunables *to_sugov_tunables(struct gov_attr_set *attr
 	return container_of(attr_set, struct sugov_tunables, attr_set);
 }
 
-static DEFINE_MUTEX(min_rate_lock);
-
 static void update_min_rate_limit_ns(struct sugov_policy *sg_policy)
 {
-	mutex_lock(&min_rate_lock);
 	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
 					   sg_policy->down_rate_delay_ns);
-	mutex_unlock(&min_rate_lock);
 }
 
 static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
@@ -1070,8 +1104,12 @@ static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 	tunables->up_rate_limit_us = rate_limit_us;
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
-		sg_policy->up_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+		sg_policy->up_rate_delay_ns = (u64)rate_limit_us * NSEC_PER_USEC;
 		update_min_rate_limit_ns(sg_policy);
+		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	}
 
 	return count;
@@ -1090,8 +1128,12 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 	tunables->down_rate_limit_us = rate_limit_us;
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
-		sg_policy->down_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+		sg_policy->down_rate_delay_ns = (u64)rate_limit_us * NSEC_PER_USEC;
 		update_min_rate_limit_ns(sg_policy);
+		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	}
 
 	return count;
@@ -1112,10 +1154,12 @@ static ssize_t hispeed_load_store(struct gov_attr_set *attr_set,
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 
-	if (kstrtouint(buf, 10, &tunables->hispeed_load))
+	unsigned int value;
+
+	if (kstrtouint(buf, 10, &value))
 		return -EINVAL;
 
-	tunables->hispeed_load = min(100U, tunables->hispeed_load);
+	WRITE_ONCE(tunables->hispeed_load, min(100U, value));
 
 	return count;
 }
@@ -1223,6 +1267,23 @@ static ssize_t target_load_store(struct gov_attr_set *attr_set, const char *buf,
 	if (kstrtouint(buf, 10, &value) || !value || value > 100)
 		return -EINVAL;
 	tunables->target_load = value;
+	{
+		struct sugov_policy *sg_policy;
+		unsigned long flags;
+
+		list_for_each_entry(sg_policy,
+			&attr_set->policy_list, tunables_hook) {
+			raw_spin_lock_irqsave(
+				&sg_policy->update_lock, flags);
+			sg_policy->hispeed_util = target_util(
+				sg_policy, sugov_hispeed_freq(sg_policy));
+			sg_policy->rtg_boost_util = target_util(
+				sg_policy, tunables->rtg_boost_freq);
+			sg_policy->need_freq_update = true;
+			raw_spin_unlock_irqrestore(
+				&sg_policy->update_lock, flags);
+		}
+	}
 	return count;
 }
 
@@ -1638,10 +1699,13 @@ static int sugov_start(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
 
+	if (!policy->cpuinfo.max_freq)
+		return -EINVAL;
+
 	sg_policy->up_rate_delay_ns =
-		sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
+		(u64)sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
 	sg_policy->down_rate_delay_ns =
-		sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
+		(u64)sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
 	update_min_rate_limit_ns(sg_policy);
 	sg_policy->last_freq_update_time	= 0;
 	sg_policy->next_freq			= 0;
@@ -1652,6 +1716,10 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->prev_cached_raw_freq		= 0;
 	sg_policy->sustained_load_start		= 0;
 	sg_policy->sustained_mode		= false;
+	sg_policy->last_ws			= 0;
+	sg_policy->curr_cycles			= 0;
+	sg_policy->last_cyc_update_time		= 0;
+	sg_policy->avg_cap			= 0;
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
@@ -1660,8 +1728,10 @@ static int sugov_start(struct cpufreq_policy *policy)
 		sg_cpu->cpu			= cpu;
 		sg_cpu->sg_policy		= sg_policy;
 		sg_cpu->min			=
-			(SCHED_CAPACITY_SCALE * policy->cpuinfo.min_freq) /
-			policy->cpuinfo.max_freq;
+			min_t(u64, SCHED_CAPACITY_SCALE,
+			div64_u64((u64)SCHED_CAPACITY_SCALE *
+				policy->cpuinfo.min_freq,
+				policy->cpuinfo.max_freq));
 	}
 
 	for_each_cpu(cpu, policy->cpus) {
