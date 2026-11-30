@@ -27,6 +27,9 @@ void arch_set_freq_scale(struct cpumask *cpus, unsigned long cur_freq,
 	unsigned long scale;
 	int i;
 
+	if (!max_freq)
+		return;
+
 	scale = (cur_freq << SCHED_CAPACITY_SHIFT) / max_freq;
 
 	for_each_cpu(i, cpus) {
@@ -41,7 +44,7 @@ void arch_set_max_freq_scale(struct cpumask *cpus,
 	unsigned long scale, max_freq;
 	int cpu = cpumask_first(cpus);
 
-	if (cpu > nr_cpu_ids)
+	if (cpu >= nr_cpu_ids)
 		return;
 
 	max_freq = per_cpu(max_cpu_freq, cpu);
