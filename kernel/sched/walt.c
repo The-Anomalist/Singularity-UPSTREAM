@@ -3123,6 +3123,9 @@ unsigned long do_thermal_cap(int cpu, unsigned long thermal_max_freq)
 	struct perf_domain *pd;
 	unsigned long freq, scale_cpu;
 
+	if (!cpu_max_table_freq[cpu])
+		return rq->cpu_capacity_orig;
+
 	if (!max_cap[cpu]) {
 		rcu_read_lock();
 		pd = rcu_dereference(rd->pd);
@@ -3133,6 +3136,10 @@ unsigned long do_thermal_cap(int cpu, unsigned long thermal_max_freq)
 		}
 
 		nr_cap_states = em_pd_nr_cap_states(pd->em_pd);
+		if (nr_cap_states <= 0) {
+			rcu_read_unlock();
+			return rq->cpu_capacity_orig;
+		}
 		scale_cpu = arch_scale_cpu_capacity(NULL, cpu);
 		freq = pd->em_pd->table[nr_cap_states - 1].frequency;
 		max_cap[cpu] = DIV_ROUND_UP(scale_cpu * freq,
