@@ -3,6 +3,7 @@
  * Copyright (C) 2020-2022 Oplus. All rights reserved.
  */
 
+#include <linux/math64.h>
 #include <linux/configfs.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -745,7 +746,9 @@ static ssize_t get_quick_mode_percent_gain_show(struct device *dev, struct devic
 	}
 	total_time = chip->quick_mode_time.tv_sec - chip->start_time;
 	gain_time = chip->quick_mode_gain_time_ms / 1000;
-	percent = (gain_time * 100) / (total_time + gain_time);
+	if (total_time >= 0 && gain_time > 0)
+		percent = (int)div64_u64((u64)gain_time * 100,
+					(u64)total_time + gain_time);
 	chg_err("total_time:%d, gain_time:%d, percent:%d\n", total_time, gain_time, percent);
 	return sprintf(buf, "%d\n", percent);
 }
