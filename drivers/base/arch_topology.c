@@ -11,6 +11,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/device.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -94,7 +95,7 @@ static ssize_t cpu_capacity_store(struct device *dev,
 	ret = kstrtoul(buf, 0, &new_capacity);
 	if (ret)
 		return ret;
-	if (new_capacity > SCHED_CAPACITY_SCALE)
+	if (!new_capacity || new_capacity > SCHED_CAPACITY_SCALE)
 		return -EINVAL;
 
 	mutex_lock(&cpu_scale_mutex);
@@ -163,7 +164,7 @@ void topology_normalize_cpu_scale(void)
 	u64 capacity;
 	int cpu;
 
-	if (!raw_capacity)
+	if (!raw_capacity || !capacity_scale)
 		return;
 
 	pr_debug("cpu_capacity: capacity_scale=%u\n", capacity_scale);
@@ -171,8 +172,8 @@ void topology_normalize_cpu_scale(void)
 	for_each_possible_cpu(cpu) {
 		pr_debug("cpu_capacity: cpu=%d raw_capacity=%u\n",
 			 cpu, raw_capacity[cpu]);
-		capacity = (raw_capacity[cpu] << SCHED_CAPACITY_SHIFT)
-			/ capacity_scale;
+		capacity = div_u64((u64)raw_capacity[cpu] <<
+				   SCHED_CAPACITY_SHIFT, capacity_scale);
 		topology_set_cpu_scale(cpu, capacity);
 		pr_debug("cpu_capacity: CPU%d cpu_capacity=%lu\n",
 			cpu, topology_get_cpu_scale(NULL, cpu));
