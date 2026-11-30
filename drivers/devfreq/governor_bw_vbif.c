@@ -25,9 +25,14 @@ static struct devfreq *df;
 static int devfreq_vbif_get_freq(struct devfreq *df,
 				unsigned long *freq)
 {
-	unsigned long ab, ib;
+	unsigned long ab = 0, ib = 0;
+
+	if (!dev_ab)
+		return -ENODEV;
 
 	if (!extern_get_bw) {
+		*dev_ab = 0;
+		dev_ib = 0;
 		*freq = 0;
 		return 0;
 	}
@@ -69,29 +74,56 @@ static int devfreq_vbif_ev_handler(struct devfreq *devfreq,
 					unsigned int event, void *data)
 {
 	int ret;
-	struct devfreq_dev_status stat;
+	struct devfreq_dev_status stat = { 0 };
 
 	switch (event) {
 	case DEVFREQ_GOV_START:
 		mutex_lock(&df_lock);
-		df = devfreq;
-		if (df->profile->get_dev_status &&
-			!df->profile->get_dev_status(df->dev.parent, &stat) &&
-			stat.private_data)
-			dev_ab = stat.private_data;
-		else
-			pr_warn("Device doesn't take AB votes!\n");
 
-		mutex_unlock(&df_lock);
+		if (df) {
+			mutex_unlock(&df_lock);
+			return -EBUSY;
+		}
 
+		mutex_lock(&devfreq->lock);
+
+		if (!devfreq->profile->get_dev_status) {
+			ret = -EINVAL;
+			goto start_unlock;
+		}
+
+		ret = devfreq->profile->get_dev_status(
+				devfreq->dev.parent, &stat);
+		if (ret)
+			goto start_unlock;
+
+		if (!stat.private_data) {
+			ret = -EINVAL;
+			goto start_unlock;
+		}
+
+		dev_ab = stat.private_data;
 		dev_ib = 0;
 		*dev_ab = 0;
+		df = devfreq;
 
-		ret = devfreq_vbif_update_bw();
+		ret = update_devfreq(devfreq);
 		if (ret) {
-			pr_err("Unable to update BW! Gov start failed!\n");
+			df = NULL;
+			dev_ab = NULL;
+			dev_ib = 0;
+		}
+
+start_unlock:
+		mutex_unlock(&devfreq->lock);
+		mutex_unlock(&df_lock);
+
+		if (ret) {
+			pr_err("VBIF governor start failed: %d\n",
+			       ret);
 			return ret;
 		}
+
 		/*
 		 * Normally at this point governors start the polling with
 		 * devfreq_monitor_start(df);
@@ -103,7 +135,16 @@ static int devfreq_vbif_ev_handler(struct devfreq *devfreq,
 
 	case DEVFREQ_GOV_STOP:
 		mutex_lock(&df_lock);
-		df = NULL;
+		mutex_lock(&devfreq->lock);
+
+		if (df == devfreq) {
+			devfreq->governor_data_detached = true;
+			df = NULL;
+			dev_ab = NULL;
+			dev_ib = 0;
+		}
+
+		mutex_unlock(&devfreq->lock);
 		mutex_unlock(&df_lock);
 
 		pr_debug("Disabled MSM VBIF governor\n");

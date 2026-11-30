@@ -145,6 +145,9 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 	u64 kbps;
 	int i, ret;
 
+	if (!d)
+		return -ENODEV;
+
 	if (new_ib < 0 || new_ab < 0)
 		return -EINVAL;
 	if (d->use_icc) {
@@ -192,41 +195,23 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 		 * DT should keep this modest; over-large uplifts are expensive on
 		 * battery-powered devices because every client vote is multiplied.
 		 */
-		if (display_active && d->icc_upscale_percent > 100 &&
-		    new_ib > d->cur_ib) {
+		if (display_active && new_ib > d->cur_ib) {
+			u32 uplift = max(d->icc_upscale_percent,
+					 d->icc_boost_percent);
 			u64 boosted;
 
-			if (avg_bw) {
+			/*
+			 * Both properties describe ramp-up headroom.
+			 * Select the stronger request rather than
+			 * compounding independent multipliers.
+			 */
+			if (uplift > 100) {
 				boosted = mult_frac((u64)avg_bw,
-						d->icc_upscale_percent, 100);
+						    uplift, 100);
 				avg_bw = min_t(u64, boosted, U32_MAX);
-			}
 
-			if (peak_bw) {
 				boosted = mult_frac((u64)peak_bw,
-						d->icc_upscale_percent, 100);
-				peak_bw = min_t(u64, boosted, U32_MAX);
-			}
-		}
-
-		/*
-		 * Optional DT controlled headroom for benchmark-heavy or latency
-		 * sensitive SKUs. Keep it screen-on and ramp-only so steady-state
-		 * or screen-off votes are not permanently inflated.
-		 */
-		if (display_active && d->icc_boost_percent > 100 &&
-		    new_ib > d->cur_ib) {
-			u64 boosted;
-
-			if (avg_bw) {
-				boosted = mult_frac((u64)avg_bw,
-						d->icc_boost_percent, 100);
-				avg_bw = min_t(u64, boosted, U32_MAX);
-			}
-
-			if (peak_bw) {
-				boosted = mult_frac((u64)peak_bw,
-						d->icc_boost_percent, 100);
+						    uplift, 100);
 				peak_bw = min_t(u64, boosted, U32_MAX);
 			}
 		}
@@ -311,12 +296,17 @@ static int set_bw(struct device *dev, int new_ib, int new_ab)
 
 	i = (d->cur_idx + 1) % DBL_BUF;
 
-	d->bw_levels[i].vectors[0].ib = (u64)new_ib * MBYTE;
-	d->bw_levels[i].vectors[0].ab =
-		div_u64((u64)new_ab * MBYTE, d->num_paths);
-	d->bw_levels[i].vectors[1].ib = (u64)new_ib * MBYTE;
-	d->bw_levels[i].vectors[1].ab =
-		div_u64((u64)new_ab * MBYTE, d->num_paths);
+	{
+		int path;
+
+		for (path = 0; path < d->num_paths; path++) {
+			d->bw_levels[i].vectors[path].ib =
+				(u64)new_ib * MBYTE;
+			d->bw_levels[i].vectors[path].ab =
+				div_u64((u64)new_ab * MBYTE,
+					d->num_paths);
+		}
+	}
 
 	dev_dbg(dev, "BW MBps: AB: %d IB: %d\n", new_ab, new_ib);
 
@@ -343,6 +333,9 @@ static int devbw_target(struct device *dev, unsigned long *freq, u32 flags)
 	struct dev_data *d = dev_get_drvdata(dev);
 	struct dev_pm_opp *opp;
 	long gov_ab;
+
+	if (!d)
+		return -ENODEV;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
@@ -401,6 +394,9 @@ static int devbw_get_dev_status(struct device *dev,
 				struct devfreq_dev_status *stat)
 {
 	struct dev_data *d = dev_get_drvdata(dev);
+
+	if (!d)
+		return -ENODEV;
 
 	stat->private_data = &d->gov_ab;
 	return 0;
@@ -748,7 +744,7 @@ int devfreq_remove_devbw(struct device *dev)
 	struct dev_data *d = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!d)
+	if (!d || IS_ERR_OR_NULL(d->df))
 		return -ENODEV;
 
 	ret = devfreq_remove_device(d->df);
@@ -783,12 +779,18 @@ int devfreq_suspend_devbw(struct device *dev)
 {
 	struct dev_data *d = dev_get_drvdata(dev);
 
+	if (!d || IS_ERR_OR_NULL(d->df))
+		return -ENODEV;
+
 	return devfreq_suspend_device(d->df);
 }
 
 int devfreq_resume_devbw(struct device *dev)
 {
 	struct dev_data *d = dev_get_drvdata(dev);
+
+	if (!d || IS_ERR_OR_NULL(d->df))
+		return -ENODEV;
 
 	return devfreq_resume_device(d->df);
 }

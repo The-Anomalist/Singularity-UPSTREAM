@@ -43,12 +43,24 @@ static DEFINE_SPINLOCK(voter_lock);
 static int devfreq_qcom_fw_target(struct device *dev, unsigned long *freq,
 				  u32 flags)
 {
-	struct devfreq_qcom_fw *d = dev_get_drvdata(dev), *pd, *v;
-	struct devfreq_dev_profile *p = &d->dp;
+	struct devfreq_qcom_fw *d = dev_get_drvdata(dev), *pd = NULL, *v;
+	struct devfreq_dev_profile *p;
 	unsigned int index;
 	unsigned long lflags;
 	struct dev_pm_opp *opp;
-	void __iomem *perf_base = d->perf_base;
+	void __iomem *perf_base;
+
+	if (!d)
+		return -ENODEV;
+
+	p = &d->dp;
+	perf_base = d->perf_base;
+
+	if (!perf_base) {
+		pd = dev_get_drvdata(dev->parent);
+		if (!pd || !pd->perf_base)
+			return -ENODEV;
+	}
 
 	if (!p->freq_table || !p->max_state)
 		return -EINVAL;
@@ -72,7 +84,6 @@ static int devfreq_qcom_fw_target(struct device *dev, unsigned long *freq,
 	WRITE_ONCE(d->index, index);
 	/* Voter */
 	if (!perf_base) {
-		pd = dev_get_drvdata(dev->parent);
 		list_for_each_entry(v, &pd->voters, voter)
 			index = max(index, v->index);
 		perf_base = pd->perf_base;
@@ -113,6 +124,7 @@ static void devfreq_qcom_remove_parent_opp(void *data)
 {
 	struct device *dev = data;
 
+	dev_set_drvdata(dev, NULL);
 	dev_pm_opp_remove_all_dynamic(dev);
 }
 
@@ -127,8 +139,13 @@ static int devfreq_qcom_fw_get_cur_freq(struct device *dev,
 						 unsigned long *freq)
 {
 	struct devfreq_qcom_fw *d = dev_get_drvdata(dev);
-	struct devfreq_dev_profile *p = &d->dp;
+	struct devfreq_dev_profile *p;
 	unsigned int index;
+
+	if (!d)
+		return -ENODEV;
+
+	p = &d->dp;
 
 	if (!p->freq_table || !p->max_state)
 		return -EINVAL;
@@ -242,7 +259,7 @@ static int devfreq_qcom_init_hw(struct platform_device *pdev)
 		return -ENOMEM;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "en-base");
-	if (!res) {
+	if (!res || resource_size(res) < sizeof(u32)) {
 		dev_err(dev, "Unable to find en-base!\n");
 		return -EINVAL;
 	}
@@ -268,7 +285,7 @@ static int devfreq_qcom_init_hw(struct platform_device *pdev)
 	}
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "perf-base");
-	if (!res) {
+	if (!res || resource_size(res) < sizeof(u32)) {
 		dev_err(dev, "Unable to find perf-base!\n");
 		ret = -EINVAL;
 		goto out;
@@ -285,7 +302,7 @@ static int devfreq_qcom_init_hw(struct platform_device *pdev)
 					"qcom,support-panic-notifier")) {
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
 								"pstate-base");
-		if (!res) {
+		if (!res || resource_size(res) < sizeof(u32)) {
 			dev_err(dev, "Unable to find pstate-base!\n");
 			ret = -EINVAL;
 			goto out;
@@ -370,14 +387,19 @@ static void devfreq_qcom_remove_voter(void *data)
 	unsigned long flags;
 	unsigned int index = 0;
 
+	if (!d)
+		return;
+
 	spin_lock_irqsave(&voter_lock, flags);
 
 	list_del_init(&d->voter);
 
-	list_for_each_entry(v, &pd->voters, voter)
-		index = max(index, v->index);
+	if (pd && pd->perf_base) {
+		list_for_each_entry(v, &pd->voters, voter)
+			index = max(index, v->index);
 
-	writel_relaxed(index, pd->perf_base);
+		writel_relaxed(index, pd->perf_base);
+	}
 
 	spin_unlock_irqrestore(&voter_lock, flags);
 
@@ -481,6 +503,7 @@ static struct platform_driver devfreq_qcom_fw_driver = {
 	.driver = {
 		.name = "devfreq-qcom-fw",
 		.of_match_table = match_table,
+		.suppress_bind_attrs = true,
 	},
 };
 
