@@ -12516,11 +12516,13 @@ static void oplus_chg_turn_on_charging_work(struct work_struct *work)
 	}
 	/* Retry only temporary VOOC bus ownership, for at most 30 seconds. */
 	if (!oplus_vooc_get_allow_reading()) {
-		if (chip->user_charge_resume_retries++ < 30)
+		if (chip->user_charge_resume_retries < 30) {
+			chip->user_charge_resume_retries++;
 			mod_delayed_work(system_wq, &chip->turn_on_charging_work,
 				msecs_to_jiffies(1000));
-		else
+		} else {
 			chg_err("user charging resume timed out waiting for VOOC\n");
+		}
 		return;
 	}
 	chip->user_charge_resume_retries = 0;
