@@ -475,11 +475,17 @@ ktime_t get_next_event_time(int cpu)
 
 	spin_lock_irqsave(&event_timer_lock, flags);
 	next = timerqueue_getnext(&per_cpu(timer_head, cpu));
-	event = container_of(next, struct event_timer_info, node);
-	spin_unlock_irqrestore(&event_timer_lock, flags);
-
-	if (!next || event->cpu != cpu)
+	if (!next) {
+		spin_unlock_irqrestore(&event_timer_lock, flags);
 		return next_event;
+	}
+
+	event = container_of(next, struct event_timer_info, node);
+	if (event->cpu != cpu) {
+		spin_unlock_irqrestore(&event_timer_lock, flags);
+		return next_event;
+	}
+	spin_unlock_irqrestore(&event_timer_lock, flags);
 
 	next_event = hrtimer_get_remaining(
 				&per_cpu(per_cpu_hrtimer.event_hrtimer, cpu));

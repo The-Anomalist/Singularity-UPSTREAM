@@ -255,6 +255,8 @@ struct cpuidle_governor {
 					struct cpuidle_device *dev,
 					bool *stop_tick);
 	void (*reflect)		(struct cpuidle_device *dev, int index);
+	/* Clean up a selection when idle entry fails. */
+	void (*abort)		(struct cpuidle_device *dev);
 };
 
 #ifdef CONFIG_CPU_IDLE

@@ -321,7 +321,13 @@ int cpuidle_enter(struct cpuidle_driver *drv, struct cpuidle_device *dev,
  */
 void cpuidle_reflect(struct cpuidle_device *dev, int index)
 {
-	if (cpuidle_curr_governor->reflect && index >= 0)
+	if (index < 0) {
+		if (cpuidle_curr_governor->abort)
+			cpuidle_curr_governor->abort(dev);
+		return;
+	}
+
+	if (cpuidle_curr_governor->reflect)
 		cpuidle_curr_governor->reflect(dev, index);
 }
 
