@@ -176,9 +176,11 @@ __read_mostly unsigned int sysctl_sched_freq_reporting_policy;
 
 static int __init set_sched_ravg_window(char *str)
 {
-	unsigned int window_size;
+	int window_size;
 
-	get_option(&str, &window_size);
+	if (get_option(&str, &window_size) != 1 ||
+	    window_size <= 0 || *str)
+		return -EINVAL;
 
 	if (window_size < DEFAULT_SCHED_RAVG_WINDOW ||
 			window_size > MAX_SCHED_RAVG_WINDOW) {
@@ -194,9 +196,11 @@ early_param("sched_ravg_window", set_sched_ravg_window);
 
 static int __init set_sched_predl(char *str)
 {
-	unsigned int predl;
+	int predl;
 
-	get_option(&str, &predl);
+	if (get_option(&str, &predl) != 1 ||
+	    *str || predl < 0 || predl > 1)
+		return -EINVAL;
 	sched_predl = !!predl;
 	return 0;
 }
@@ -301,7 +305,7 @@ static u64
 update_window_start(struct rq *rq, u64 wallclock, int event)
 {
 	s64 delta;
-	int nr_windows;
+	u64 nr_windows;
 	u64 old_window_start = rq->window_start;
 
 	delta = wallclock - rq->window_start;
@@ -360,7 +364,8 @@ void clear_ed_task(struct task_struct *p, struct rq *rq)
 
 static inline bool is_ed_task(struct task_struct *p, u64 wallclock)
 {
-	return (wallclock - p->last_wake_ts >= EARLY_DETECTION_DURATION);
+	return wallclock >= p->last_wake_ts &&
+	       wallclock - p->last_wake_ts >= EARLY_DETECTION_DURATION;
 }
 
 bool early_detection_notify(struct rq *rq, u64 wallclock)
@@ -453,7 +458,12 @@ void sched_account_irqtime(int cpu, struct task_struct *curr,
 		 * cputime (wallclock) uses sched_clock so use the same here
 		 * for consistency.
 		 */
-		delta += sched_clock() - wallclock;
+		{
+			u64 now = sched_clock();
+
+			if (now >= wallclock)
+				delta += now - wallclock;
+		}
 		update_task_ravg(curr, rq, IRQ_UPDATE, sched_ktime_clock(),
 				 delta);
 		raw_spin_unlock(&rq->lock);
@@ -685,7 +695,8 @@ static inline void create_subtraction_entry(struct rq *rq, u64 ws, int index)
 
 static int get_top_index(unsigned long *bitmap, unsigned long old_top)
 {
-	int index = find_next_bit(bitmap, NUM_LOAD_INDICES, old_top);
+	int index = find_next_bit(bitmap, NUM_LOAD_INDICES,
+				 NUM_LOAD_INDICES - 1 - old_top);
 
 	if (index == NUM_LOAD_INDICES)
 		return 0;
@@ -693,7 +704,7 @@ static int get_top_index(unsigned long *bitmap, unsigned long old_top)
 	return NUM_LOAD_INDICES - 1 - index;
 }
 
-static bool get_subtraction_index(struct rq *rq, u64 ws)
+static int get_subtraction_index(struct rq *rq, u64 ws)
 {
 	int i;
 	u64 oldest = ULLONG_MAX;
@@ -1456,10 +1467,17 @@ static inline u64 scale_exec_time(u64 delta, struct rq *rq)
 /* Convert busy time to frequency equivalent
  * Assumes load is scaled to 1024
  */
-static inline unsigned int load_to_freq(struct rq *rq, unsigned int load)
+static inline unsigned int load_to_freq(struct rq *rq, u64 load)
 {
-	return mult_frac(cpu_max_possible_freq(cpu_of(rq)), load,
-			 (unsigned int) capacity_orig_of(cpu_of(rq)));
+	unsigned long capacity = capacity_orig_of(cpu_of(rq));
+	unsigned int max_freq = cpu_max_possible_freq(cpu_of(rq));
+
+	if (!capacity || !max_freq)
+		return 0;
+
+	load = min_t(u64, load,
+		div64_u64((u64)UINT_MAX * capacity, max_freq));
+	return div64_u64(load * max_freq, capacity);
 }
 
 bool do_pl_notif(struct rq *rq)
@@ -2543,7 +2561,7 @@ static int cpufreq_notifier_policy(struct notifier_block *nb,
 	SCHED_BUG_ON(!policy->max);
 
 	for_each_cpu(i, &policy_cluster)
-		cpu_max_table_freq[i] = policy->cpuinfo.max_freq;
+		WRITE_ONCE(cpu_max_table_freq[i], policy->cpuinfo.max_freq);
 
 	for_each_cpu(i, &policy_cluster) {
 		cluster = cpu_rq(i)->cluster;
@@ -2651,7 +2669,7 @@ int register_cpu_cycle_counter_cb(struct cpu_cycle_counter_cb *cb)
 	unsigned long flags;
 
 	mutex_lock(&cluster_lock);
-	if (!cb->get_cpu_cycle_counter) {
+	if (!cb || !cb->get_cpu_cycle_counter) {
 		mutex_unlock(&cluster_lock);
 		return -EINVAL;
 	}
@@ -3106,53 +3124,26 @@ static bool is_cluster_hosting_top_app(struct sched_cluster *cluster)
 	return (is_min_capacity_cluster(cluster) == grp_on_min);
 }
 
-static unsigned long max_cap[NR_CPUS];
 static unsigned long thermal_cap_cpu[NR_CPUS];
 
 unsigned long thermal_cap(int cpu)
 {
-	return thermal_cap_cpu[cpu] ?: SCHED_CAPACITY_SCALE;
+	return READ_ONCE(thermal_cap_cpu[cpu]) ?: SCHED_CAPACITY_SCALE;
 }
 
 unsigned long do_thermal_cap(int cpu, unsigned long thermal_max_freq)
 {
-	struct rq *rq = cpu_rq(cpu);
-#ifdef CONFIG_ENERGY_MODEL
-	int nr_cap_states;
-	struct root_domain *rd = rq->rd;
-	struct perf_domain *pd;
-	unsigned long freq, scale_cpu;
+	unsigned long max_freq = READ_ONCE(cpu_max_table_freq[cpu]);
+	unsigned long capacity = arch_scale_cpu_capacity(NULL, cpu);
 
-	if (!cpu_max_table_freq[cpu])
-		return rq->cpu_capacity_orig;
+	if (!max_freq)
+		return capacity;
 
-	if (!max_cap[cpu]) {
-		rcu_read_lock();
-		pd = rcu_dereference(rd->pd);
+	thermal_max_freq = min(thermal_max_freq, max_freq);
 
-		if (!pd || !pd->em_pd || !pd->em_pd->table) {
-			rcu_read_unlock();
-			return rq->cpu_capacity_orig;
-		}
-
-		nr_cap_states = em_pd_nr_cap_states(pd->em_pd);
-		if (nr_cap_states <= 0) {
-			rcu_read_unlock();
-			return rq->cpu_capacity_orig;
-		}
-		scale_cpu = arch_scale_cpu_capacity(NULL, cpu);
-		freq = pd->em_pd->table[nr_cap_states - 1].frequency;
-		max_cap[cpu] = DIV_ROUND_UP(scale_cpu * freq,
-					cpu_max_table_freq[cpu]);
-		rcu_read_unlock();
-	}
-#endif
-
-	if (cpu_max_table_freq[cpu])
-		return div64_ul(thermal_max_freq * max_cap[cpu],
-				cpu_max_table_freq[cpu]);
-	else
-		return rq->cpu_capacity_orig;
+	return min_t(u64, capacity,
+		     div64_ul((u64)thermal_max_freq * capacity,
+			      max_freq));
 }
 
 static DEFINE_SPINLOCK(cpu_freq_min_max_lock);
@@ -3167,7 +3158,7 @@ void sched_update_cpu_freq_min_max(const cpumask_t *cpus, u32 fmin, u32 fmax)
 	cpumask_copy(&cpumask, cpus);
 
 	for_each_cpu(i, &cpumask)
-		thermal_cap_cpu[i] = do_thermal_cap(i, fmax);
+		WRITE_ONCE(thermal_cap_cpu[i], do_thermal_cap(i, fmax));
 
 	for_each_cpu(i, &cpumask) {
 		cluster = cpu_rq(i)->cluster;
