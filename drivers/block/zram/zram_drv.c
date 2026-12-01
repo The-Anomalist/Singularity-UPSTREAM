@@ -1319,6 +1319,12 @@ static void zram_free_page(struct zram *zram, size_t index)
 {
 	struct zram_entry *entry;
 
+	/*
+	 * Invalidate outstanding recompression candidates before
+	 * releasing or replacing the current slot contents.
+	 */
+	zram->table[index].generation++;
+
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	zram->table[index].ac_time = 0;
 #endif
@@ -1365,27 +1371,17 @@ out:
 		~(1UL << ZRAM_LOCK | 1UL << ZRAM_UNDER_WB));
 }
 
-static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
-				struct bio *bio, bool partial_io)
+/*
+ * Read an in-memory object while the caller holds the slot lock.
+ * Backing-device reads must be handled separately.
+ */
+static int zram_read_locked(struct zram *zram, struct page *page,
+			    u32 index)
 {
 	int ret;
 	struct zram_entry *entry;
 	unsigned int size;
 	void *src, *dst;
-
-	zram_slot_lock(zram, index);
-	if (zram_test_flag(zram, index, ZRAM_WB)) {
-		struct bio_vec bvec;
-
-		zram_slot_unlock(zram, index);
-
-		bvec.bv_page = page;
-		bvec.bv_len = PAGE_SIZE;
-		bvec.bv_offset = 0;
-		return read_from_bdev(zram, &bvec,
-				zram_get_element(zram, index),
-				bio, partial_io);
-	}
 
 	entry = zram_get_entry(zram, index);
 	if (!entry || zram_test_flag(zram, index, ZRAM_SAME)) {
@@ -1396,7 +1392,6 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 		mem = kmap_atomic(page);
 		zram_fill_page(mem, PAGE_SIZE, value);
 		kunmap_atomic(mem);
-		zram_slot_unlock(zram, index);
 		return 0;
 	}
 
@@ -1420,6 +1415,30 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 		zcomp_stream_put(comp);
 	}
 	zs_unmap_object(zram->mem_pool, zram_entry_handle(zram, entry));
+
+	return ret;
+}
+
+static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
+				struct bio *bio, bool partial_io)
+{
+	int ret;
+
+	zram_slot_lock(zram, index);
+	if (zram_test_flag(zram, index, ZRAM_WB)) {
+		struct bio_vec bvec;
+
+		zram_slot_unlock(zram, index);
+
+		bvec.bv_page = page;
+		bvec.bv_len = PAGE_SIZE;
+		bvec.bv_offset = 0;
+		return read_from_bdev(zram, &bvec,
+				zram_get_element(zram, index),
+				bio, partial_io);
+	}
+
+	ret = zram_read_locked(zram, page, index);
 	zram_slot_unlock(zram, index);
 
 	/* Should NEVER happen. Return bio error if it does. */
@@ -1875,6 +1894,10 @@ static void zram_reset_device(struct zram *zram)
 	 * pass. Stop it before taking the write side of init_lock to avoid
 	 * teardown races and lock inversion.
 	 */
+	/* Drain initialization before cancelling newly queued work. */
+	down_write(&zram->init_lock);
+	up_write(&zram->init_lock);
+
 	cancel_delayed_work_sync(&zram->recompress_work);
 
 	down_write(&zram->init_lock);
@@ -1893,15 +1916,16 @@ static void zram_reset_device(struct zram *zram)
 	set_capacity(zram->disk, 0);
 	part_stat_set_all(&zram->disk->part0, 0);
 
-	up_write(&zram->init_lock);
-	/* I/O operation under all of CPU are done so let's free */
+	/* Pending I/O is drained and initialization remains excluded. */
 	zram_meta_free(zram, disksize);
 	memset(&zram->stats, 0, sizeof(zram->stats));
 	zcomp_destroy(comp);
 	if (zram->recomp)
 		zcomp_destroy(zram->recomp);
 	zram->recomp = NULL;
+	zram->comp = NULL;
 	reset_bdev(zram);
+	up_write(&zram->init_lock);
 }
 
 static ssize_t disksize_store(struct device *dev,
@@ -1917,6 +1941,11 @@ static ssize_t disksize_store(struct device *dev,
 		return -EINVAL;
 
 	down_write(&zram->init_lock);
+	if (READ_ONCE(zram->claim)) {
+		err = -EBUSY;
+		goto out_unlock;
+	}
+
 	if (init_done(zram)) {
 		pr_info("Cannot change disksize for initialized device\n");
 		err = -EBUSY;
@@ -1958,8 +1987,9 @@ static ssize_t disksize_store(struct device *dev,
 	 * Give freshly-created swap some time to establish its working set.
 	 * The worker itself only touches genuinely cold entries.
 	 */
-	if (zram->recomp)
-		queue_delayed_work(system_freezable_wq,
+	if (zram->recomp &&
+	    IS_ENABLED(CONFIG_ZRAM_MEMORY_TRACKING))
+		queue_delayed_work(system_freezable_power_efficient_wq,
 				   &zram->recompress_work,
 				   120 * HZ);
 
@@ -2005,18 +2035,18 @@ static ssize_t reset_store(struct device *dev,
 	}
 
 	/* From now on, anyone can't open /dev/zram[0-9] */
-	zram->claim = true;
+	WRITE_ONCE(zram->claim, true);
 	mutex_unlock(&bdev->bd_mutex);
 
 	/* Make sure all the pending I/O are finished */
 	fsync_bdev(bdev);
 	zram_reset_device(zram);
 	revalidate_disk(zram->disk);
-	bdput(bdev);
 
 	mutex_lock(&bdev->bd_mutex);
-	zram->claim = false;
+	WRITE_ONCE(zram->claim, false);
 	mutex_unlock(&bdev->bd_mutex);
+	bdput(bdev);
 
 	return len;
 }
@@ -2095,6 +2125,7 @@ static ssize_t recompress_algorithm_store(struct device *dev,
 #define ZRAM_RECOMPRESS_COLD_SEC		120
 #define ZRAM_RECOMPRESS_SCAN_MAX	32768UL
 #define ZRAM_RECOMPRESS_BATCH_MAX	1024UL
+#define ZRAM_RECOMPRESS_ATTEMPT_MAX	2048UL
 #define ZRAM_RECOMPRESS_MIN_SAVING	128U
 
 static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
@@ -2104,6 +2135,7 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 	unsigned long start;
 	unsigned long scanned;
 	unsigned long recompressed = 0;
+	unsigned long attempted = 0;
 	struct page *page;
 	struct page *comp_page;
 	int ret = 0;
@@ -2119,10 +2151,17 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 	if (!nr_pages || !zram->recomp)
 		return 0;
 
+	if (automatic &&
+	    (!IS_ENABLED(CONFIG_ZRAM_MEMORY_TRACKING) ||
+	     !atomic64_read(&zram->stats.pages_stored)))
+		return 0;
+
 	if (zram_dedup_enabled(zram))
 		return -EOPNOTSUPP;
 
-	page = alloc_page(GFP_KERNEL);
+	page = alloc_page(automatic ?
+			  (GFP_KERNEL & ~__GFP_RECLAIM) |
+			  __GFP_NOWARN : GFP_KERNEL);
 	if (!page)
 		return -ENOMEM;
 
@@ -2131,7 +2170,9 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 	 * release the per-CPU zcomp stream before doing a potentially sleeping
 	 * zsmalloc allocation.
 	 */
-	comp_page = alloc_page(GFP_KERNEL);
+	comp_page = alloc_page(automatic ?
+			  (GFP_KERNEL & ~__GFP_RECLAIM) |
+			  __GFP_NOWARN : GFP_KERNEL);
 	if (!comp_page) {
 		__free_page(page);
 		return -ENOMEM;
@@ -2151,6 +2192,7 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 	for (scanned = 0; scanned < scan_limit; scanned++) {
 		struct zram_entry *entry = NULL;
 		struct zram_entry *old_entry;
+		u64 old_generation;
 		struct zcomp_strm *zstrm;
 		unsigned long alloced_pages;
 		unsigned long index = start + scanned;
@@ -2167,14 +2209,23 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 		ktime_t old_ac_time;
 #endif
 
+		if (!(scanned & 63))
+			cond_resched();
+
 		if (index >= nr_pages)
 			index -= nr_pages;
 
 		if (automatic &&
-		    recompressed >= ZRAM_RECOMPRESS_BATCH_MAX)
+		    (recompressed >= ZRAM_RECOMPRESS_BATCH_MAX ||
+		     attempted >= ZRAM_RECOMPRESS_ATTEMPT_MAX))
 			break;
 
-		zram_slot_lock(zram, index);
+		if (automatic) {
+			if (!zram_slot_trylock(zram, index))
+				continue;
+		} else {
+			zram_slot_lock(zram, index);
+		}
 
 		if (!zram_allocated(zram, index) ||
 		    zram_test_flag(zram, index, ZRAM_WB) ||
@@ -2221,20 +2272,35 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 
 		old_entry = zram_get_entry(zram, index);
 		old_size = zram_get_obj_size(zram, index);
+		old_generation = zram->table[index].generation;
+
+		if (automatic &&
+		    old_size <= ZRAM_RECOMPRESS_MIN_SAVING) {
+			zram_slot_unlock(zram, index);
+			continue;
+		}
+
 		was_idle = zram_test_flag(zram, index, ZRAM_IDLE);
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 		old_ac_time = zram->table[index].ac_time;
 #endif
 
+		/*
+		 * Read the selected object under the existing slot lock.
+		 * Do not allow a concurrent replacement or writeback
+		 * transition between selection and decompression.
+		 */
+		if (automatic)
+			attempted++;
+
+		err = zram_read_locked(zram, page, index);
 		zram_slot_unlock(zram, index);
 
-		/*
-		 * Re-read the object through the normal zram path so both
-		 * compressed and incompressible objects are handled correctly.
-		 */
-		err = __zram_bvec_read(zram, page, index, NULL, false);
-		if (err)
+		if (unlikely(err)) {
+			pr_err_ratelimited("Recompression read failed: %d, page=%lu\n",
+					   err, index);
 			continue;
+		}
 
 		zstrm = zcomp_stream_get(zram->recomp);
 
@@ -2265,6 +2331,10 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 		 * zram_entry_alloc() may sleep.  The per-CPU compression
 		 * stream has already been released above.
 		 */
+		if (automatic)
+			gfp = (gfp & ~__GFP_RECLAIM) |
+			      __GFP_NOWARN;
+
 		entry = zram_entry_alloc(zram, comp_len, gfp);
 		if (!entry) {
 			ret = -ENOMEM;
@@ -2287,18 +2357,26 @@ static int zram_recompress_pages(struct zram *zram, int mode, bool automatic)
 				zram_entry_handle(zram, entry));
 
 		/*
-		 * The slot was unlocked during decompression/compression.
+		 * The slot was unlocked during compression and allocation.
 		 * Revalidate both the object identity and its metadata before
 		 * replacing anything.  If normal I/O touched or replaced the
 		 * slot, throw our candidate away.
 		 */
-		zram_slot_lock(zram, index);
+		if (automatic) {
+			if (!zram_slot_trylock(zram, index)) {
+				zram_entry_free(zram, entry);
+				continue;
+			}
+		} else {
+			zram_slot_lock(zram, index);
+		}
 
 		if (!zram_allocated(zram, index) ||
 		    zram_test_flag(zram, index, ZRAM_WB) ||
 		    zram_test_flag(zram, index, ZRAM_SAME) ||
 		    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
 		    zram_test_flag(zram, index, ZRAM_RECOMP) ||
+		    zram->table[index].generation != old_generation ||
 		    zram_get_entry(zram, index) != old_entry ||
 		    zram_get_obj_size(zram, index) != old_size
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
@@ -2365,20 +2443,32 @@ static void zram_recompress_workfn(struct work_struct *work)
 	struct zram *zram =
 		container_of(to_delayed_work(work), struct zram,
 			     recompress_work);
+	unsigned long delay = ZRAM_RECOMPRESS_INTERVAL;
+	int ret = 0;
 
 	down_read(&zram->init_lock);
 
-	if (init_done(zram) && zram->recomp)
-		zram_recompress_pages(zram, 0, true);
+	if (init_done(zram) && zram->recomp &&
+	    IS_ENABLED(CONFIG_ZRAM_MEMORY_TRACKING))
+		ret = zram_recompress_pages(zram, 0, true);
+
+	/*
+	 * Background recompression is opportunistic. Avoid repeated
+	 * allocation attempts when memory is temporarily constrained.
+	 */
+	if (!atomic64_read(&zram->stats.pages_stored))
+		delay = 120 * HZ;
+	else if (ret == -ENOMEM)
+		delay = 60 * HZ;
 
 	/*
 	 * Re-arm while holding init_lock.  Device reset first synchronously
 	 * cancels this work before taking the write side of init_lock.
 	 */
-	if (init_done(zram) && zram->recomp)
-		queue_delayed_work(system_freezable_wq,
-				   &zram->recompress_work,
-				   ZRAM_RECOMPRESS_INTERVAL);
+	if (init_done(zram) && zram->recomp &&
+	    IS_ENABLED(CONFIG_ZRAM_MEMORY_TRACKING))
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &zram->recompress_work, delay);
 
 	up_read(&zram->init_lock);
 }
@@ -2535,7 +2625,7 @@ static int zram_add(void)
 	device_id = ret;
 
 	init_rwsem(&zram->init_lock);
-	INIT_DELAYED_WORK(&zram->recompress_work,
+	INIT_DEFERRABLE_WORK(&zram->recompress_work,
 			  zram_recompress_workfn);
 #ifdef CONFIG_ZRAM_WRITEBACK
 	spin_lock_init(&zram->wb_limit_lock);
@@ -2642,7 +2732,7 @@ static int zram_remove(struct zram *zram)
 		return -EBUSY;
 	}
 
-	zram->claim = true;
+	WRITE_ONCE(zram->claim, true);
 	mutex_unlock(&bdev->bd_mutex);
 
 	zram_debugfs_unregister(zram);

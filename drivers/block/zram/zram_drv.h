@@ -75,6 +75,8 @@ struct zram_table_entry {
 		unsigned long element;
 	};
 	unsigned long flags;
+	/* Protected by the slot lock. */
+	u64 generation;
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	ktime_t ac_time;
 #endif
