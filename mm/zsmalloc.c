@@ -1007,7 +1007,7 @@ static void __free_zspage(struct zs_pool *pool, struct size_class *class,
 					&pool->pages_allocated);
 }
 
-static void free_zspage(struct zs_pool *pool, struct size_class *class,
+static bool free_zspage(struct zs_pool *pool, struct size_class *class,
 				struct zspage *zspage)
 {
 	VM_BUG_ON(get_zspage_inuse(zspage));
@@ -1015,11 +1015,13 @@ static void free_zspage(struct zs_pool *pool, struct size_class *class,
 
 	if (!trylock_zspage(zspage)) {
 		kick_deferred_free(pool);
-		return;
+		return false;
 	}
 
 	remove_zspage(class, zspage, ZS_EMPTY);
 	__free_zspage(pool, class, zspage);
+
+	return true;
 }
 
 /* Initialize a newly allocated zspage */
@@ -2338,18 +2340,42 @@ static unsigned long zs_can_compact(struct size_class *class)
 }
 
 static unsigned long __zs_compact(struct zs_pool *pool,
-				  struct size_class *class)
+				  struct size_class *class,
+				  unsigned long *budget,
+				  unsigned long *scanned)
 {
 	struct zs_compact_control cc;
-	struct zspage *src_zspage;
+	struct zspage *src_zspage = NULL;
 	struct zspage *dst_zspage = NULL;
 	unsigned long pages_freed = 0;
 
 	spin_lock(&class->lock);
-	while ((src_zspage = isolate_zspage(class, true))) {
+
+	if (!zs_can_compact(class)) {
+		spin_unlock(&class->lock);
+		return 0;
+	}
+
+	while ((!budget || *budget) &&
+	       (src_zspage = isolate_zspage(class, true))) {
+		unsigned int inuse;
+		bool progress;
 
 		if (!zs_can_compact(class))
 			break;
+
+		if (budget) {
+			/*
+			 * Charge the source zspage against the reclaim
+			 * budget, allowing one compound allocation
+			 * to complete without partial isolation.
+			 */
+			*budget -= min_t(unsigned long, *budget,
+					 class->pages_per_zspage);
+			*scanned += class->pages_per_zspage;
+		}
+
+		inuse = get_zspage_inuse(src_zspage);
 
 		cc.obj_idx = 0;
 		cc.s_page = get_first_page(src_zspage);
@@ -2371,10 +2397,24 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 			break;
 
 		putback_zspage(class, dst_zspage);
+
+		progress = get_zspage_inuse(src_zspage) < inuse;
+
 		if (putback_zspage(class, src_zspage) == ZS_EMPTY) {
-			free_zspage(pool, class, src_zspage);
-			pages_freed += class->pages_per_zspage;
+			if (free_zspage(pool, class, src_zspage))
+				pages_freed += class->pages_per_zspage;
+			progress = true;
 		}
+
+		src_zspage = NULL;
+
+		/*
+		 * Pinned objects can prevent migration. Avoid repeatedly
+		 * isolating the same source without making progress.
+		 */
+		if (!progress)
+			break;
+
 		spin_unlock(&class->lock);
 		cond_resched();
 		spin_lock(&class->lock);
@@ -2388,7 +2428,9 @@ static unsigned long __zs_compact(struct zs_pool *pool,
 	return pages_freed;
 }
 
-unsigned long zs_compact(struct zs_pool *pool)
+static unsigned long zs_compact_budget(struct zs_pool *pool,
+				       unsigned long *budget,
+				       unsigned long *scanned)
 {
 	int i;
 	struct size_class *class;
@@ -2410,13 +2452,21 @@ unsigned long zs_compact(struct zs_pool *pool)
 			continue;
 		if (class->index != i)
 			continue;
-		pages_freed += __zs_compact(pool, class);
+		if (budget && !*budget)
+			break;
+
+		pages_freed += __zs_compact(pool, class,
+					   budget, scanned);
 	}
 
 	atomic_long_add(pages_freed, &pool->stats.pages_compacted);
 	atomic_set(&pool->compaction_in_progress, 0);
 
 	return pages_freed;
+}
+unsigned long zs_compact(struct zs_pool *pool)
+{
+	return zs_compact_budget(pool, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(zs_compact);
 
@@ -2429,6 +2479,8 @@ EXPORT_SYMBOL_GPL(zs_pool_stats);
 static unsigned long zs_shrinker_scan(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
+	unsigned long budget = sc->nr_to_scan;
+	unsigned long scanned = 0;
 	unsigned long pages_freed;
 	struct zs_pool *pool = container_of(shrinker, struct zs_pool,
 			shrinker);
@@ -2438,9 +2490,18 @@ static unsigned long zs_shrinker_scan(struct shrinker *shrinker,
 	 * Can run concurrently with a manually triggered
 	 * (by user) compaction.
 	 */
-	pages_freed = zs_compact(pool);
+	if (!budget) {
+		sc->nr_scanned = 0;
+		return SHRINK_STOP;
+	}
 
-	return pages_freed ? pages_freed : SHRINK_STOP;
+	pages_freed = zs_compact_budget(pool, &budget, &scanned);
+	sc->nr_scanned = scanned;
+
+	if (!scanned)
+		return SHRINK_STOP;
+
+	return pages_freed;
 }
 
 static unsigned long zs_shrinker_count(struct shrinker *shrinker,
@@ -2451,6 +2512,9 @@ static unsigned long zs_shrinker_count(struct shrinker *shrinker,
 	unsigned long pages_to_free = 0;
 	struct zs_pool *pool = container_of(shrinker, struct zs_pool,
 			shrinker);
+
+	if (!atomic_long_read(&pool->pages_allocated))
+		return 0;
 
 	for (i = ZS_SIZE_CLASSES - 1; i >= 0; i--) {
 		class = pool->size_class[i];
