@@ -667,6 +667,7 @@ static struct memlat_node *register_common(struct device *dev,
 		of_child = hw->get_child_of_node(dev);
 		hw->freq_map = init_core_dev_map(dev, of_child,
 					"qcom,core-dev-table");
+		of_node_put(of_child);
 	} else {
 		hw->freq_map = init_core_dev_map(dev, NULL,
 					"qcom,core-dev-table");

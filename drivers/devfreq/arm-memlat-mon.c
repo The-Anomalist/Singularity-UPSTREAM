@@ -270,6 +270,19 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 		for_each_cpu(cpu, &mon->cpus) {
 			unsigned int mon_idx =
 				memlat_cpu_index(&mon->cpus, cpu);
+			if (!mon->requested_update_ms) {
+				mon->miss_ev[mon_idx].baseline_valid = false;
+				mon->miss_ev[mon_idx].valid = false;
+
+				if (mon->wb_ev && mon->access_ev) {
+					mon->wb_ev[mon_idx].baseline_valid = false;
+					mon->wb_ev[mon_idx].valid = false;
+					mon->access_ev[mon_idx].baseline_valid = false;
+					mon->access_ev[mon_idx].valid = false;
+				}
+				continue;
+			}
+
 			read_event(&mon->miss_ev[mon_idx]);
 
 			if (mon->wb_ev_id && mon->access_ev_id) {
@@ -664,6 +677,29 @@ static void request_update_ms(struct memlat_hwmon *hw, unsigned int update_ms)
 	mutex_unlock(&df->lock);
 
 	mutex_lock(&cpu_grp->mons_lock);
+	if (!update_ms || !mon->requested_update_ms) {
+		unsigned int cpu;
+
+		clear_snapshot(mon);
+
+		for_each_cpu(cpu, &mon->cpus) {
+			unsigned int idx =
+				memlat_cpu_index(&mon->cpus, cpu);
+
+			if (mon->miss_ev) {
+				mon->miss_ev[idx].baseline_valid = false;
+				mon->miss_ev[idx].valid = false;
+			}
+			if (mon->access_ev) {
+				mon->access_ev[idx].baseline_valid = false;
+				mon->access_ev[idx].valid = false;
+			}
+			if (mon->wb_ev) {
+				mon->wb_ev[idx].baseline_valid = false;
+				mon->wb_ev[idx].valid = false;
+			}
+		}
+	}
 	mon->requested_update_ms = update_ms;
 	set_update_ms(cpu_grp);
 	mutex_unlock(&cpu_grp->mons_lock);
@@ -688,6 +724,7 @@ static int get_mask_from_dev_handle(struct platform_device *pdev,
 				break;
 			}
 		}
+		of_node_put(dev_phandle);
 		dev_phandle = of_parse_phandle(dev->of_node,
 						"qcom,cpulist", i++);
 	}
@@ -818,7 +855,8 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 	mutex_lock(&cpu_grp->mons_lock);
 	if (cpu_grp->num_inited_mons >= cpu_grp->num_mons) {
 		ret = -EINVAL;
-		goto unlock_out;
+		mutex_unlock(&cpu_grp->mons_lock);
+		goto unlock_probe;
 	}
 
 	mon = &cpu_grp->mons[cpu_grp->num_inited_mons];
@@ -957,12 +995,16 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 	if (ret) {
 		mutex_lock(&cpu_grp->mons_lock);
 		cpu_grp->num_inited_mons--;
+		of_node_put(mon->hw.of_node);
+		mon->hw.of_node = NULL;
 		mutex_unlock(&cpu_grp->mons_lock);
 	}
 
 	goto unlock_probe;
 
 unlock_out:
+	of_node_put(mon->hw.of_node);
+	mon->hw.of_node = NULL;
 	mutex_unlock(&cpu_grp->mons_lock);
 unlock_probe:
 	mutex_unlock(&memlat_probe_lock);
@@ -982,6 +1024,9 @@ static int arm_memlat_mon_driver_probe(struct platform_device *pdev)
 	switch (type) {
 	case MEMLAT_CPU_GRP:
 		ret = memlat_cpu_grp_probe(pdev);
+		if (ret)
+			break;
+
 		if (of_get_available_child_count(dev->of_node))
 			of_platform_populate(dev->of_node, NULL, NULL, dev);
 		break;
