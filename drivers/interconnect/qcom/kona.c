@@ -6648,7 +6648,11 @@ static u64 kona_afm_ewma(u64 old, u64 sample)
 	 * disappear completely. The equivalent weighted form keeps useful
 	 * precision while remaining cheap in the ICC hot path.
 	 */
-	return div64_u64(old * 7 + sample, 8);
+	if (old <= (U64_MAX - sample) / 7)
+		return (old * 7 + sample) >> 3;
+
+	return (old >> 3) * 7 + (sample >> 3) +
+		(((old & 7) * 7 + (sample & 7)) >> 3);
 }
 
 static u32 kona_afm_normalized_delta(u64 delta, u64 reference)
@@ -6659,8 +6663,59 @@ static u32 kona_afm_normalized_delta(u64 delta, u64 reference)
 	if (delta >= reference)
 		return KONA_AFM_SCORE_MAX;
 
-	return min_t(u64, KONA_AFM_SCORE_MAX,
-		     div64_u64(delta * KONA_AFM_SCALE, reference));
+	if (delta <= U64_MAX / KONA_AFM_SCALE)
+		return min_t(u64, KONA_AFM_SCORE_MAX,
+			     div64_u64(delta * KONA_AFM_SCALE,
+				       reference));
+
+	/*
+	 * Compute the fractional score without overflowing the
+	 * numerator. KONA_AFM_SCALE is a power of two.
+	 */
+	{
+		u32 scale = KONA_AFM_SCALE;
+		u32 score = 0;
+
+		BUILD_BUG_ON(KONA_AFM_SCALE &
+			     (KONA_AFM_SCALE - 1));
+
+		while (scale > 1) {
+			score <<= 1;
+			if (delta >= reference - delta) {
+				delta -= reference - delta;
+				score++;
+			} else {
+				delta += delta;
+			}
+			scale >>= 1;
+		}
+
+		return min_t(u32, score, KONA_AFM_SCORE_MAX);
+	}
+}
+
+/*
+ * Scale bandwidth without overflowing intermediate products.
+ * Saturate only when the final result cannot fit in u64.
+ */
+static u64 kona_afm_scale_bw(u64 value, u32 multiplier, u32 divisor)
+{
+	u64 quotient, fraction;
+	u32 remainder;
+
+	if (!multiplier)
+		return 0;
+
+	if (value <= U64_MAX / multiplier)
+		return div_u64(value * multiplier, divisor);
+
+	quotient = div_u64_rem(value, divisor, &remainder);
+	fraction = div_u64((u64)remainder * multiplier, divisor);
+
+	if (quotient > (U64_MAX - fraction) / multiplier)
+		return U64_MAX;
+
+	return quotient * multiplier + fraction;
 }
 
 static void kona_icc_cpu_afm_evaluate(struct kona_icc_provider *qp,
@@ -6825,23 +6880,24 @@ static void kona_icc_cpu_afm_evaluate(struct kona_icc_provider *qp,
 		  KONA_AFM_RATIO_MIN_PERMILLE) * score /
 		 KONA_AFM_SCORE_MAX);
 
-	ratio_target = div64_u64(raw_avg * ratio, 1000);
+	ratio_target = kona_afm_scale_bw(raw_avg, ratio, 1000);
 	target_peak = max(raw_peak, ratio_target);
 
 	/*
 	 * AB represents sustained traffic and therefore receives only a small,
 	 * score-proportional uplift. IB carries most of the latency response.
 	 */
-	target_avg = raw_avg +
-		div64_u64(raw_avg *
-			  KONA_AFM_AB_UPLIFT_MAX_PERCENT * score,
-			  100ULL * KONA_AFM_SCORE_MAX);
+	target_avg = raw_avg;
+	kona_icc_add_cpu_ab(&target_avg,
+		kona_afm_scale_bw(raw_avg,
+			KONA_AFM_AB_UPLIFT_MAX_PERCENT * score,
+			100U * KONA_AFM_SCORE_MAX));
 
 	target_avg = max(target_avg, KONA_AFM_MIN_AB_KB);
 	target_peak = max(target_peak, KONA_AFM_MIN_IB_KB);
 
 	/*
-	 * Residency scales continuously from 8 to 56 ms.
+	 * Residency scales between the configured minimum and maximum.
 	 */
 	hold_ms = KONA_AFM_HOLD_MIN_MS +
 		((KONA_AFM_HOLD_MAX_MS - KONA_AFM_HOLD_MIN_MS) *
