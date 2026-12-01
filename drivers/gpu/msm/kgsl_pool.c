@@ -60,6 +60,8 @@ static unsigned int kgsl_pool_max_pages;
  */
 static DEFINE_SPINLOCK(kgsl_pool_account_lock);
 static unsigned long kgsl_pool_cached_pages;
+/* Protected by kgsl_pool_account_lock. */
+static bool kgsl_pool_active;
 
 /* Singularity AGMM: GPU pool observability */
 static atomic64_t kgsl_pool_hits = ATOMIC64_INIT(0);
@@ -174,6 +176,9 @@ _kgsl_get_pool_from_order(unsigned int order)
 static bool kgsl_pool_can_cache(struct kgsl_page_pool *pool,
                                unsigned long pages)
 {
+    if (!kgsl_pool_active)
+        return false;
+
     if ((unsigned int)atomic_read(&pool->page_count) >=
             pool->max_pages)
         return false;
@@ -278,7 +283,16 @@ static int kgsl_pool_page_count(struct kgsl_page_pool *kgsl_pool)
 
 static void kgsl_pool_schedule_refill(struct kgsl_page_pool *pool)
 {
-	if (!kgsl_pool_background_refill || !pool || !pool->reserved_pages)
+	unsigned int target;
+	bool can_cache;
+
+	if (!READ_ONCE(kgsl_pool_background_refill) || !pool)
+		return;
+
+	target = min_t(unsigned int, pool->reserved_pages,
+			pool->max_pages);
+
+	if (!target || kgsl_pool_page_count(pool) > target / 2)
 		return;
 
 	if (kgsl_pool_recent_reclaim()) {
@@ -286,8 +300,13 @@ static void kgsl_pool_schedule_refill(struct kgsl_page_pool *pool)
 		return;
 	}
 
-	if (kgsl_pool_page_count(pool) * 2 <= pool->reserved_pages)
+	spin_lock(&kgsl_pool_account_lock);
+	can_cache = kgsl_pool_can_cache(pool,
+				       1UL << pool->pool_order);
+	if (can_cache)
 		schedule_work(&kgsl_pool_refill_work);
+
+	spin_unlock(&kgsl_pool_account_lock);
 }
 
 /* Returns the number of pages in all kgsl page pools */
@@ -791,10 +810,21 @@ static void kgsl_pool_reserve_pages(void)
 		for (j = 0; j < page_count; j++) {
 			int order = kgsl_pools[i].pool_order;
 			gfp_t gfp_mask = kgsl_gfp_mask(order);
+			bool can_cache;
+
+			spin_lock(&kgsl_pool_account_lock);
+			can_cache = kgsl_pool_can_cache(&kgsl_pools[i],
+						       1UL << order);
+			spin_unlock(&kgsl_pool_account_lock);
+
+			if (!can_cache)
+				break;
 
 			page = alloc_pages(gfp_mask, order);
-			if (page != NULL)
-				_kgsl_pool_add_page(&kgsl_pools[i], page);
+			if (!page)
+				break;
+
+			_kgsl_pool_add_page(&kgsl_pools[i], page);
 		}
 	}
 }
@@ -846,6 +876,9 @@ static void kgsl_pool_refill_worker(struct work_struct *work)
 			gfp_t gfp_mask = kgsl_gfp_mask(pool->pool_order);
 			struct page *page;
 			bool can_cache;
+
+			if (!READ_ONCE(kgsl_pool_background_refill))
+				return;
 
 			if (kgsl_pool_recent_reclaim()) {
 				atomic64_inc(&kgsl_pool_refill_reclaim_skips);
@@ -931,14 +964,12 @@ static unsigned long
 kgsl_pool_shrink_count_objects(struct shrinker *shrinker,
 					struct shrink_control *sc)
 {
-	unsigned long count = 0;
-	int i;
+	unsigned long count;
 
 	/* Trigger mem_workqueue flush to free memory */
 	kgsl_schedule_work(&kgsl_driver.mem_work);
 
-	for (i = 0; i < kgsl_num_pools; i++)
-		count += kgsl_pool_size(&kgsl_pools[i]);
+	count = READ_ONCE(kgsl_pool_cached_pages);
 
 	return count ? count : SHRINK_EMPTY;
 }
@@ -962,6 +993,9 @@ static void kgsl_pool_config(unsigned int order, unsigned int reserved_pages,
 #endif
 	if (order > KGSL_MAX_POOL_ORDER ||
 	    kgsl_num_pools >= KGSL_MAX_POOLS)
+		return;
+
+	if (_kgsl_get_pool_from_order(order))
 		return;
 
 	/* DT reservations count compound entries, not base pages. */
@@ -992,14 +1026,14 @@ static void kgsl_of_parse_mempools(struct device_node *node)
 		max_pages = UINT_MAX;
 
 		if (of_property_read_u32(child, "reg", &index))
-			return;
+			continue;
 
 		if (index >= KGSL_MAX_POOLS)
 			continue;
 
 		if (of_property_read_u32(child, "qcom,mempool-page-size",
 					&page_size))
-			return;
+			continue;
 
 		of_property_read_u32(child, "qcom,mempool-reserved",
 				&reserved_pages);
@@ -1009,6 +1043,11 @@ static void kgsl_of_parse_mempools(struct device_node *node)
 
 		of_property_read_u32(child, "qcom,mempool-max-pages",
 				&max_pages);
+
+		if (page_size < PAGE_SIZE ||
+		    !is_power_of_2(page_size) ||
+		    page_size > (PAGE_SIZE << KGSL_MAX_POOL_ORDER))
+			continue;
 
 		kgsl_pool_config(ilog2(page_size >> PAGE_SHIFT), reserved_pages,
 				allocation_allowed, max_pages);
@@ -1026,11 +1065,11 @@ static void kgsl_of_get_mempools(struct device_node *parent)
 	 * then fallback to default pool configuration.
 	 */
 	if (totalram_pages < (SZ_2G >> PAGE_SHIFT))
-		node = of_find_compatible_node(parent, NULL,
+		node = of_find_compatible_node(of_node_get(parent), NULL,
 				"qcom,gpu-mempools-lowmem");
 
 	if (node == NULL)
-		node = of_find_compatible_node(parent, NULL,
+		node = of_find_compatible_node(of_node_get(parent), NULL,
 				"qcom,gpu-mempools");
 
 	if (node != NULL) {
@@ -1038,6 +1077,7 @@ static void kgsl_of_get_mempools(struct device_node *parent)
 		of_property_read_u32(node, "qcom,mempool-max-pages",
 				&kgsl_pool_max_pages);
 		kgsl_of_parse_mempools(node);
+		of_node_put(node);
 	}
 }
 
@@ -1109,20 +1149,38 @@ void kgsl_init_page_pools(struct kgsl_device *device)
 	/* Establish cache limits before admitting reserved pages. */
 	kgsl_pool_apply_ram_policy();
 
-	/* Reserve the appropriate number of pages for each pool */
-	kgsl_pool_reserve_pages();
+	/*
+	 * Do not reserve cached pages unless the VM can reclaim them.
+	 * Fall back to direct system allocations on registration failure.
+	 */
+	if (register_shrinker(&kgsl_pool_shrinker)) {
+		pr_warn("kgsl: unable to register page pool shrinker\n");
+		kgsl_num_pools = 0;
+		kgsl_pool_max_pages = 0;
+		return;
+	}
 
-	/* Initialize shrinker */
-	register_shrinker(&kgsl_pool_shrinker);
+	spin_lock(&kgsl_pool_account_lock);
+	kgsl_pool_active = true;
+	spin_unlock(&kgsl_pool_account_lock);
+
+	kgsl_pool_reserve_pages();
 }
 
 void kgsl_exit_page_pools(void)
 {
+	/*
+	 * Stop new admissions and refill scheduling before
+	 * synchronizing reclaim and draining cached pages.
+	 */
+	spin_lock(&kgsl_pool_account_lock);
+	kgsl_pool_active = false;
+	spin_unlock(&kgsl_pool_account_lock);
+
+	unregister_shrinker(&kgsl_pool_shrinker);
+
 	cancel_work_sync(&kgsl_pool_refill_work);
 
-	/* Release all pages in pools, if any.*/
+	/* Release all cached pages. */
 	kgsl_pool_reduce(0, true);
-
-	/* Unregister shrinker */
-	unregister_shrinker(&kgsl_pool_shrinker);
 }

@@ -5478,6 +5478,10 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 	/* Allocate memory for dma_parms and set the max_seg_size */
 	device->dev->dma_parms =
 		kzalloc(sizeof(*device->dev->dma_parms), GFP_KERNEL);
+	if (!device->dev->dma_parms) {
+		status = -ENOMEM;
+		goto error_close_mmu;
+	}
 
 	dma_set_max_seg_size(device->dev, KGSL_DMA_BIT_MASK);
 
@@ -5486,7 +5490,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	status = kgsl_reclaim_init(device);
 	if (status)
-		goto error_close_mmu;
+		goto error_close_pools;
 
 	idr_init(&device->timelines);
 	spin_lock_init(&device->timelines_lock);
@@ -5514,9 +5518,10 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 		qos->type = PM_QOS_REQ_AFFINE_CORES;
 
-		cpumask_empty(&qos->cpus_affine);
+		cpumask_clear(&qos->cpus_affine);
 		for_each_possible_cpu(cpu) {
-			if ((1 << cpu) & device->pwrctrl.l2pc_cpus_mask)
+			if (cpu < 32 &&
+			    (BIT(cpu) & device->pwrctrl.l2pc_cpus_mask))
 				cpumask_set_cpu(cpu, &qos->cpus_affine);
 		}
 
@@ -5533,6 +5538,10 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	return 0;
 
+error_close_pools:
+	kgsl_exit_page_pools();
+	kfree(device->dev->dma_parms);
+	device->dev->dma_parms = NULL;
 error_close_mmu:
 	kgsl_mmu_close(device);
 error_pwrctrl_close:
@@ -5714,12 +5723,13 @@ static int __init kgsl_core_init(void)
 	kgsl_driver.worker_thread = kthread_run(kthread_worker_fn,
 		&kgsl_driver.worker, "kgsl_worker_thread");
 
-	kgsl_bind_worker_to_perf_cores(kgsl_driver.worker_thread);
-
 	if (IS_ERR(kgsl_driver.worker_thread)) {
+		result = PTR_ERR(kgsl_driver.worker_thread);
 		pr_err("kgsl: unable to start kgsl thread\n");
 		goto err;
 	}
+
+	kgsl_bind_worker_to_perf_cores(kgsl_driver.worker_thread);
 
 	sched_setscheduler(kgsl_driver.worker_thread, SCHED_FIFO, &param);
 

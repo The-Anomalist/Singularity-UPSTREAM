@@ -142,8 +142,11 @@ static ssize_t kgsl_proc_state_store(struct kobject *kobj,
 
 	if (sysfs_streq(buf, "foreground")) {
 		set_bit(KGSL_PROC_STATE, &process->state);
-		if (kgsl_process_private_get(process))
-			kgsl_schedule_work(&process->fg_work);
+		if (kgsl_process_private_get(process)) {
+			if (!queue_work(kgsl_driver.workqueue,
+					&process->fg_work))
+				kgsl_process_private_put(process);
+		}
 	} else if (sysfs_streq(buf, "background"))
 		clear_bit(KGSL_PROC_STATE, &process->state);
 	else
