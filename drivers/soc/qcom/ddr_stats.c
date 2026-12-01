@@ -9,6 +9,7 @@
 #include <linux/errno.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/types.h>
@@ -51,8 +52,24 @@ struct ddr_stats_kobj_attr {
 
 static u64 get_time_in_msec(u64 counter)
 {
-	do_div(counter, (arch_timer_get_rate()/MSEC_PER_SEC));
-	return counter;
+	u32 rate = arch_timer_get_rate();
+	u32 remainder;
+	u64 seconds, msec;
+
+	if (!rate)
+		return 0;
+
+	seconds = div_u64_rem(counter, rate, &remainder);
+	if (seconds > U64_MAX / MSEC_PER_SEC)
+		return U64_MAX;
+
+	msec = seconds * MSEC_PER_SEC;
+	seconds = div_u64((u64)remainder * MSEC_PER_SEC, rate);
+
+	if (seconds > U64_MAX - msec)
+		return U64_MAX;
+
+	return msec + seconds;
 }
 
 static ssize_t ddr_stats_append_data_to_buf(char *buf, int length, int *count,
@@ -136,24 +153,33 @@ static ssize_t ddr_stats_show(struct kobject *kobj,
 
 	pdata = GET_PDATA_OF_ATTR(attr);
 
+	if (pdata->phys_size <
+	    offsetofend(struct ddr_stats_data, entry_count))
+		return -EINVAL;
+
 	reg = ioremap_nocache(pdata->phys_addr_base, pdata->phys_size);
 	if (!reg) {
 		pr_err("ERROR could not ioremap start=%pa, len=%u\n",
 		       &pdata->phys_addr_base, pdata->phys_size);
-		return 0;
+		return -ENOMEM;
 	}
 
 	key = readl_relaxed(reg + offsetof(struct ddr_stats_data, key));
 	if (key != MAGIC_KEY1) {
 		pr_err("Invalid key\n");
-		return 0;
+		iounmap(reg);
+		return -EIO;
 	}
 
 	entry_count = readl_relaxed(reg + offsetof(struct ddr_stats_data,
 				    entry_count));
-	if (entry_count > MAX_NUM_MODES) {
+	if (entry_count > MAX_NUM_MODES ||
+	    entry_count > (pdata->phys_size -
+		offsetofend(struct ddr_stats_data, entry_count)) /
+		sizeof(struct stats_entry)) {
 		pr_err("Invalid entry count\n");
-		return 0;
+		iounmap(reg);
+		return -EIO;
 	}
 
 	length = ddr_stats_copy_stats(buf, PAGE_SIZE, reg, entry_count);
@@ -167,6 +193,7 @@ static int ddr_stats_create_sysfs(struct platform_device *pdev,
 {
 	struct kobject *ddr_stats_kobj = NULL;
 	struct ddr_stats_kobj_attr *ddr_stats_ka = NULL;
+	int ret;
 
 	ddr_stats_kobj = kobject_create_and_add("ddr", power_kobj);
 	if (!ddr_stats_kobj) {
@@ -190,9 +217,15 @@ static int ddr_stats_create_sysfs(struct platform_device *pdev,
 	ddr_stats_ka->ka.show = ddr_stats_show;
 	ddr_stats_ka->ka.store = NULL;
 
-	platform_set_drvdata(pdev, ddr_stats_ka);
+	ret = sysfs_create_file(ddr_stats_kobj,
+				&ddr_stats_ka->ka.attr);
+	if (ret) {
+		kobject_put(ddr_stats_kobj);
+		return ret;
+	}
 
-	return sysfs_create_file(ddr_stats_kobj, &ddr_stats_ka->ka.attr);
+	platform_set_drvdata(pdev, ddr_stats_ka);
+	return 0;
 }
 
 static int ddr_stats_probe(struct platform_device *pdev)
@@ -214,6 +247,9 @@ static int ddr_stats_probe(struct platform_device *pdev)
 	offset = platform_get_resource_byname(pdev, IORESOURCE_MEM,
 					      "offset_addr");
 	if (offset) {
+		if (resource_size(offset) < sizeof(u32))
+			return -EINVAL;
+
 		/* Remap the ddr stats pointer */
 		phys_ptr = ioremap_nocache(offset->start, SZ_4);
 		if (!phys_ptr) {
