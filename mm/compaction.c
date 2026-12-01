@@ -2882,6 +2882,15 @@ static int kcompactd(void *p)
 			psi_memstall_enter(&pflags);
 			kcompactd_do_work(pgdat);
 			psi_memstall_leave(&pflags);
+
+			/*
+			 * Allocation-driven compaction indicates that
+			 * fragmentation conditions may have changed.
+			 * Resume the normal proactive check interval.
+			 */
+			proactive_backoff = 0;
+			next_proactive = jiffies + msecs_to_jiffies(
+				HPAGE_FRAG_CHECK_INTERVAL_MSEC);
 		}
 
 		proactiveness =
@@ -2925,7 +2934,15 @@ static int kcompactd(void *p)
 					(unsigned int)
 					PROACTIVE_MAX_BACKOFF_SHIFT);
 		} else {
-			proactive_backoff = 0;
+			/*
+			 * Healthy fragmentation levels do not require
+			 * frequent proactive checks. Back off while
+			 * retaining allocation-driven compaction.
+			 */
+			proactive_backoff = min(
+				proactive_backoff + 1,
+				(unsigned int)
+				PROACTIVE_MAX_BACKOFF_SHIFT);
 		}
 
 		next_proactive = jiffies + msecs_to_jiffies(
