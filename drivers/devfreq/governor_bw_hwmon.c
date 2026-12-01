@@ -465,6 +465,9 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 		node->sampled = false;
 		__bw_hwmon_sample_end(node->hw);
 		fresh_sample = node->sampled;
+	} else if (hw->set_hw_events) {
+		/* Hardware IRQ samples use programmed sampling windows. */
+		fresh_sample = node->sampled;
 	}
 	node->sampled = false;
 
@@ -535,8 +538,8 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 
 	/*
 	 * Count fresh decision-window samples for hysteresis.
-	 * An IRQ-only early decision must not count as another
-	 * completed sampling window.
+	 * Hardware samples use programmed windows, while early
+	 * software IRQ decisions retain their existing semantics.
 	 */
 	if (meas_mbps >= hyst_lo_tol && meas_mbps > MIN_MBPS
 	    && fresh_sample) {
