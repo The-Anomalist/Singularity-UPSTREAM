@@ -2298,13 +2298,14 @@ static bool can_steal_fallback(unsigned int order, int start_mt)
 static bool boost_eligible(struct zone *z)
 {
 	unsigned long high_wmark, threshold;
-	unsigned long reclaim_eligible, free_pages;
+	unsigned long reclaim_eligible, free_pages, free_cma;
 
 	high_wmark = z->_watermark[WMARK_HIGH];
 	reclaim_eligible = zone_page_state_snapshot(z, NR_ZONE_INACTIVE_FILE) +
 			zone_page_state_snapshot(z, NR_ZONE_ACTIVE_FILE);
-	free_pages = zone_page_state(z, NR_FREE_PAGES) -
-			zone_page_state(z, NR_FREE_CMA_PAGES);
+	free_pages = zone_page_state(z, NR_FREE_PAGES);
+	free_cma = zone_page_state(z, NR_FREE_CMA_PAGES);
+	free_pages -= min(free_pages, free_cma);
 	threshold = high_wmark + (2 * mult_frac(high_wmark,
 					watermark_boost_factor, 10000));
 
@@ -4256,7 +4257,7 @@ static int
 __perform_reclaim(gfp_t gfp_mask, unsigned int order,
 					const struct alloc_context *ac)
 {
-	struct reclaim_state reclaim_state;
+	struct reclaim_state reclaim_state = { };
 	int progress;
 	unsigned int noreclaim_flag;
 	unsigned long pflags;
@@ -5503,7 +5504,7 @@ void show_free_areas(unsigned int filter, nodemask_t *nodemask)
 #endif
 			K(node_page_state(pgdat, NR_WRITEBACK_TEMP)),
 			K(node_page_state(pgdat, NR_UNSTABLE_NFS)),
-			pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES ?
+			READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES ?
 				"yes" : "no");
 	}
 
@@ -6803,6 +6804,9 @@ static void __meminit pgdat_init_internals(struct pglist_data *pgdat)
 	pgdat_init_split_queue(pgdat);
 	pgdat_init_kcompactd(pgdat);
 
+	pgdat->kswapd_order = 0;
+	pgdat->kswapd_classzone_idx = MAX_NR_ZONES;
+
 	init_waitqueue_head(&pgdat->kswapd_wait);
 	init_waitqueue_head(&pgdat->pfmemalloc_wait);
 
@@ -8010,19 +8014,26 @@ int watermark_boost_factor_sysctl_handler(struct ctl_table *table, int write,
 	return 0;
 }
 
+static DEFINE_MUTEX(kswapd_sysctl_lock);
+
 int kswapd_threads_sysctl_handler(struct ctl_table *table, int write,
 	void __user *buffer, size_t *length, loff_t *ppos)
 {
 	int rc;
 
-	rc = proc_dointvec_minmax(table, write, buffer, length, ppos);
-	if (rc)
-		return rc;
+	/*
+	 * Serialize thread-count changes independently of memory
+	 * hotplug, which may be disabled.
+	 */
+	mutex_lock(&kswapd_sysctl_lock);
 
-	if (write)
+	rc = proc_dointvec_minmax(table, write, buffer, length, ppos);
+	if (!rc && write)
 		update_kswapd_threads();
 
-	return 0;
+	mutex_unlock(&kswapd_sysctl_lock);
+
+	return rc;
 }
 
 int watermark_scale_factor_sysctl_handler(struct ctl_table *table, int write,

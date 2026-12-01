@@ -183,6 +183,8 @@ static inline bool lru_gen_skip_cma(struct page *page, struct scan_control *sc)
 int kswapd_threads = DEF_KSWAPD_THREADS_PER_NODE;
 int kswapd_threads_current = DEF_KSWAPD_THREADS_PER_NODE;
 
+static DEFINE_SPINLOCK(kswapd_request_lock);
+
 #ifdef ARCH_HAS_PREFETCH
 #define prefetch_prev_lru_page(_page, _base, _field)			\
 	do {								\
@@ -619,6 +621,13 @@ static unsigned long do_shrink_slab(struct shrink_control *shrinkctl,
 		if (ret == SHRINK_STOP)
 			break;
 		freed += ret;
+
+		/*
+		 * Preserve the remaining scan budget if the shrinker
+		 * cannot make progress during this invocation.
+		 */
+		if (!shrinkctl->nr_scanned)
+			break;
 
 		count_vm_events(SLABS_SCANNED, shrinkctl->nr_scanned);
 		total_scan -= shrinkctl->nr_scanned;
@@ -3882,13 +3891,10 @@ static struct lru_gen_mm_walk *set_mm_walk(struct pglist_data *pgdat)
 {
 	struct lru_gen_mm_walk *walk = current->reclaim_state->mm_walk;
 
-	if (pgdat && current_is_kswapd()) {
-		VM_WARN_ON_ONCE(walk);
-
-		walk = &pgdat->mm_walk;
+	if (current_is_kswapd()) {
+		if (!walk)
+			walk = current->reclaim_state->kswapd_walk;
 	} else if (!pgdat && !walk) {
-		VM_WARN_ON_ONCE(current_is_kswapd());
-
 		walk = kzalloc(sizeof(*walk), __GFP_HIGH | __GFP_NOMEMALLOC | __GFP_NOWARN);
 	}
 
@@ -5947,8 +5953,13 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	 * sleep. On reclaim progress, reset the failure counter. A
 	 * successful direct reclaim run will revive a dormant kswapd.
 	 */
-	if (reclaimable)
-		pgdat->kswapd_failures = 0;
+	if (reclaimable) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&kswapd_request_lock, flags);
+		WRITE_ONCE(pgdat->kswapd_failures, 0);
+		spin_unlock_irqrestore(&kswapd_request_lock, flags);
+	}
 
 	return reclaimable;
 }
@@ -6183,7 +6194,7 @@ static bool allow_direct_reclaim(pg_data_t *pgdat)
 	int i;
 	bool wmark_ok;
 
-	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES)
+	if (READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES)
 		return true;
 
 	for (i = 0; i <= ZONE_NORMAL; i++) {
@@ -6206,8 +6217,12 @@ static bool allow_direct_reclaim(pg_data_t *pgdat)
 
 	/* kswapd must be awake if processes are being throttled */
 	if (!wmark_ok && waitqueue_active(&pgdat->kswapd_wait)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&kswapd_request_lock, flags);
 		if (READ_ONCE(pgdat->kswapd_classzone_idx) > ZONE_NORMAL)
 			WRITE_ONCE(pgdat->kswapd_classzone_idx, ZONE_NORMAL);
+		spin_unlock_irqrestore(&kswapd_request_lock, flags);
 
 		wake_up_interruptible(&pgdat->kswapd_wait);
 	}
@@ -6558,7 +6573,7 @@ static bool prepare_kswapd_sleep(pg_data_t *pgdat, int order, int classzone_idx)
 		wake_up_all(&pgdat->pfmemalloc_wait);
 
 	/* Hopeless node, leave it to direct reclaim */
-	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES)
+	if (READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES)
 		return true;
 
 	if (pgdat_balanced(pgdat, order, classzone_idx)) {
@@ -6659,8 +6674,8 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 		if (!managed_zone(zone))
 			continue;
 
-		nr_boost_reclaim += zone->watermark_boost;
-		zone_boosts[i] = zone->watermark_boost;
+		zone_boosts[i] = READ_ONCE(zone->watermark_boost);
+		nr_boost_reclaim += zone_boosts[i];
 	}
 	boosted = nr_boost_reclaim;
 
@@ -6794,8 +6809,15 @@ restart:
 			sc.priority--;
 	} while (sc.priority >= 1);
 
-	if (!sc.nr_reclaimed)
-		pgdat->kswapd_failures++;
+	if (!sc.nr_reclaimed) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&kswapd_request_lock, flags);
+		if (pgdat->kswapd_failures < MAX_RECLAIM_RETRIES)
+			WRITE_ONCE(pgdat->kswapd_failures,
+				   pgdat->kswapd_failures + 1);
+		spin_unlock_irqrestore(&kswapd_request_lock, flags);
+	}
 
 out:
 	/* If reclaim was boosted, account for the reclaim done in this pass */
@@ -6888,11 +6910,15 @@ static void kswapd_try_to_sleep(pg_data_t *pgdat, int alloc_order, int reclaim_o
 		 * the previous request that slept prematurely.
 		 */
 		if (remaining) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&kswapd_request_lock, flags);
 			WRITE_ONCE(pgdat->kswapd_classzone_idx,
 				   kswapd_classzone_idx(pgdat, classzone_idx));
 
 			if (READ_ONCE(pgdat->kswapd_order) < reclaim_order)
 				WRITE_ONCE(pgdat->kswapd_order, reclaim_order);
+			spin_unlock_irqrestore(&kswapd_request_lock, flags);
 		}
 
 		finish_wait(&pgdat->kswapd_wait, &wait);
@@ -6950,8 +6976,14 @@ static int kswapd(void *p)
 	pg_data_t *pgdat = (pg_data_t*)p;
 	struct task_struct *tsk = current;
 
+#ifdef CONFIG_LRU_GEN
+	struct lru_gen_mm_walk private_walk = { };
+#endif
 	struct reclaim_state reclaim_state = {
 		.reclaimed_slab = 0,
+#ifdef CONFIG_LRU_GEN
+		.kswapd_walk = &private_walk,
+#endif
 	};
 	const struct cpumask *cpumask = cpumask_of_node(pgdat->node_id);
 
@@ -6974,34 +7006,37 @@ static int kswapd(void *p)
 	tsk->flags |= PF_MEMALLOC | PF_SWAPWRITE | PF_KSWAPD;
 	set_freezable();
 
-	WRITE_ONCE(pgdat->kswapd_order, 0);
-	WRITE_ONCE(pgdat->kswapd_classzone_idx, MAX_NR_ZONES);
 	for ( ; ; ) {
 		bool ret;
+		unsigned long flags;
 
+		spin_lock_irqsave(&kswapd_request_lock, flags);
 		alloc_order = reclaim_order = READ_ONCE(pgdat->kswapd_order);
 		classzone_idx = kswapd_classzone_idx(pgdat, classzone_idx);
+		spin_unlock_irqrestore(&kswapd_request_lock, flags);
 
 kswapd_try_sleep:
 		kswapd_try_to_sleep(pgdat, alloc_order, reclaim_order,
 					classzone_idx);
-
-		/* Read the new order and classzone_idx */
-		alloc_order = reclaim_order = READ_ONCE(pgdat->kswapd_order);
-		classzone_idx = kswapd_classzone_idx(pgdat, classzone_idx);
-		WRITE_ONCE(pgdat->kswapd_order, 0);
-		WRITE_ONCE(pgdat->kswapd_classzone_idx, MAX_NR_ZONES);
 
 		ret = try_to_freeze();
 		if (kthread_should_stop())
 			break;
 
 		/*
-		 * We can speed up thawing tasks if we don't call balance_pgdat
-		 * after returning from the refrigerator
+		 * Preserve pending requests across freezing and worker
+		 * termination instead of consuming them without reclaim.
 		 */
 		if (ret)
 			continue;
+
+		/* Consume the pending request as one transaction. */
+		spin_lock_irqsave(&kswapd_request_lock, flags);
+		alloc_order = reclaim_order = READ_ONCE(pgdat->kswapd_order);
+		classzone_idx = kswapd_classzone_idx(pgdat, classzone_idx);
+		WRITE_ONCE(pgdat->kswapd_order, 0);
+		WRITE_ONCE(pgdat->kswapd_classzone_idx, MAX_NR_ZONES);
+		spin_unlock_irqrestore(&kswapd_request_lock, flags);
 
 		/*
 		 * Reclaim begins at the requested order but if a high-order
@@ -7036,6 +7071,7 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 {
 	pg_data_t *pgdat;
 	enum zone_type curr_idx;
+	unsigned long flags;
 
 	if (!managed_zone(zone))
 		return;
@@ -7044,6 +7080,8 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 		return;
 
 	pgdat = zone->zone_pgdat;
+
+	spin_lock_irqsave(&kswapd_request_lock, flags);
 	curr_idx = READ_ONCE(pgdat->kswapd_classzone_idx);
 
 	if (curr_idx == MAX_NR_ZONES || curr_idx < classzone_idx)
@@ -7051,12 +7089,13 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 
 	if (READ_ONCE(pgdat->kswapd_order) < order)
 		WRITE_ONCE(pgdat->kswapd_order, order);
+	spin_unlock_irqrestore(&kswapd_request_lock, flags);
 
 	if (!waitqueue_active(&pgdat->kswapd_wait))
 		return;
 
 	/* Hopeless node, leave it to direct reclaim if possible */
-	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES ||
+	if (READ_ONCE(pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES ||
 	    (pgdat_balanced(pgdat, order, classzone_idx) &&
 	     !pgdat_watermark_boosted(pgdat, classzone_idx))) {
 		/*
@@ -7087,7 +7126,7 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
  */
 unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
 {
-	struct reclaim_state reclaim_state;
+	struct reclaim_state reclaim_state = { };
 	struct scan_control sc = {
 		.nr_to_reclaim = nr_to_reclaim,
 		.gfp_mask = GFP_HIGHUSER_MOVABLE,
@@ -7122,10 +7161,45 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
    not required for correctness.  So if the last cpu in a node goes
    away, we get changed to run anywhere: as the first one comes back,
    restore their cpu bindings. */
+static DEFINE_SPINLOCK(kswapd_task_lock);
+
+static struct task_struct *kswapd_task_get(pg_data_t *pgdat, int hid)
+{
+	struct task_struct *task;
+
+	spin_lock(&kswapd_task_lock);
+	task = pgdat->kswapd[hid];
+	if (task)
+		get_task_struct(task);
+	spin_unlock(&kswapd_task_lock);
+
+	return task;
+}
+
+static void kswapd_task_publish(pg_data_t *pgdat, int hid,
+				struct task_struct *task)
+{
+	spin_lock(&kswapd_task_lock);
+	pgdat->kswapd[hid] = task;
+	spin_unlock(&kswapd_task_lock);
+}
+
+static void kswapd_task_stop(pg_data_t *pgdat, int hid)
+{
+	struct task_struct *task;
+
+	spin_lock(&kswapd_task_lock);
+	task = pgdat->kswapd[hid];
+	pgdat->kswapd[hid] = NULL;
+	spin_unlock(&kswapd_task_lock);
+
+	if (task)
+		kthread_stop(task);
+}
+
 static int kswapd_cpu_online(unsigned int cpu)
 {
 	int nid, hid;
-	int nr_threads = kswapd_threads_current;
 
 	for_each_node_state(nid, N_MEMORY) {
 		pg_data_t *pgdat = NODE_DATA(nid);
@@ -7133,9 +7207,16 @@ static int kswapd_cpu_online(unsigned int cpu)
 
 		mask = cpumask_of_node(pgdat->node_id);
 		if (cpumask_any_and(cpu_online_mask, mask) < nr_cpu_ids) {
-			for (hid = 0; hid < nr_threads; hid++) {
+			for (hid = 0; hid < MAX_KSWAPD_THREADS; hid++) {
+				struct task_struct *task;
+
+				task = kswapd_task_get(pgdat, hid);
+				if (!task)
+					continue;
+
 				/* One of our CPUs online: restore mask */
-				set_cpus_allowed_ptr(pgdat->kswapd[hid], mask);
+				set_cpus_allowed_ptr(task, mask);
+				put_task_struct(task);
 			}
 		}
 	}
@@ -7144,38 +7225,37 @@ static int kswapd_cpu_online(unsigned int cpu)
 
 static void update_kswapd_threads_node(int nid)
 {
-	pg_data_t *pgdat;
-	int drop, increase;
-	int last_idx, start_idx, hid;
-	int nr_threads = kswapd_threads_current;
+	pg_data_t *pgdat = NODE_DATA(nid);
+	int requested = READ_ONCE(kswapd_threads);
+	int hid;
 
-	pgdat = NODE_DATA(nid);
-	last_idx = nr_threads - 1;
-	if (kswapd_threads < nr_threads) {
-		drop = nr_threads - kswapd_threads;
-		for (hid = last_idx; hid > (last_idx - drop); hid--) {
-			if (pgdat->kswapd[hid]) {
-				kthread_stop(pgdat->kswapd[hid]);
-				pgdat->kswapd[hid] = NULL;
-			}
+	requested = clamp_t(int, requested, 1, MAX_KSWAPD_THREADS);
+
+	/*
+	 * Remove workers outside the requested range before
+	 * filling missing slots within that range.
+	 */
+	for (hid = MAX_KSWAPD_THREADS - 1; hid >= requested; hid--)
+		kswapd_task_stop(pgdat, hid);
+
+	for (hid = 0; hid < requested; hid++) {
+		struct task_struct *task;
+
+		task = kswapd_task_get(pgdat, hid);
+		if (task) {
+			put_task_struct(task);
+			continue;
 		}
-	} else {
-		increase = kswapd_threads - nr_threads;
-		start_idx = last_idx + 1;
-		for (hid = start_idx; hid < (start_idx + increase); hid++) {
-			pgdat->kswapd[hid] = kthread_run(kswapd, pgdat,
-						"kswapd%d:%d", nid, hid);
-			if (IS_ERR(pgdat->kswapd[hid])) {
-				pr_err("Failed to start kswapd%d on node %d\n",
-					hid, nid);
-				pgdat->kswapd[hid] = NULL;
-				/*
-				 * We are out of resources. Do not start any
-				 * more threads.
-				 */
-				break;
-			}
+
+		task = kthread_run(kswapd, pgdat,
+				   "kswapd%d:%d", nid, hid);
+		if (IS_ERR(task)) {
+			pr_err("Failed to start kswapd%d on node %d: %ld\n",
+			       hid, nid, PTR_ERR(task));
+			break;
 		}
+
+		kswapd_task_publish(pgdat, hid, task);
 	}
 }
 
@@ -7183,8 +7263,10 @@ void update_kswapd_threads(void)
 {
 	int nid;
 
-	if (kswapd_threads_current == kswapd_threads)
-		return;
+	/*
+	 * Reconcile even when the requested count is unchanged:
+	 * an earlier worker creation attempt may have failed.
+	 */
 
 	/*
 	 * Hold the memory hotplug lock to avoid racing with memory
@@ -7215,16 +7297,19 @@ int kswapd_run(int nid)
 
 	nr_threads = kswapd_threads;
 	for (hid = 0; hid < nr_threads; hid++) {
-		pgdat->kswapd[hid] = kthread_run(kswapd, pgdat, "kswapd%d:%d",
-							nid, hid);
-		if (IS_ERR(pgdat->kswapd[hid])) {
+		struct task_struct *task;
+
+		task = kthread_run(kswapd, pgdat, "kswapd%d:%d",
+				   nid, hid);
+		if (IS_ERR(task)) {
 			/* failure at boot is fatal */
 			BUG_ON(system_state < SYSTEM_RUNNING);
 			pr_err("Failed to start kswapd%d on node %d\n",
 				hid, nid);
-			ret = PTR_ERR(pgdat->kswapd[hid]);
-			pgdat->kswapd[hid] = NULL;
+			ret = PTR_ERR(task);
+			continue;
 		}
+		kswapd_task_publish(pgdat, hid, task);
 	}
 	kswapd_threads_current = nr_threads;
 	return ret;
@@ -7236,17 +7321,10 @@ int kswapd_run(int nid)
  */
 void kswapd_stop(int nid)
 {
-	struct task_struct *kswapd;
 	int hid;
-	int nr_threads = kswapd_threads_current;
 
-	for (hid = 0; hid < nr_threads; hid++) {
-		kswapd = NODE_DATA(nid)->kswapd[hid];
-		if (kswapd) {
-			kthread_stop(kswapd);
-			NODE_DATA(nid)->kswapd[hid] = NULL;
-		}
-	}
+	for (hid = 0; hid < MAX_KSWAPD_THREADS; hid++)
+		kswapd_task_stop(NODE_DATA(nid), hid);
 }
 
 static int __init kswapd_init(void)
@@ -7348,7 +7426,7 @@ static int __node_reclaim(struct pglist_data *pgdat, gfp_t gfp_mask, unsigned in
 	/* Minimum pages needed in order to stay on node */
 	const unsigned long nr_pages = 1 << order;
 	struct task_struct *p = current;
-	struct reclaim_state reclaim_state;
+	struct reclaim_state reclaim_state = { };
 	unsigned int noreclaim_flag;
 	struct scan_control sc = {
 		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
