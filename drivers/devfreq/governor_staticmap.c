@@ -183,6 +183,8 @@ static int devfreq_clock_change_notify_cb(
 	d->dev_clk_cur_freq = data->new_rate / 1000;
 
 	ret = update_devfreq(df);
+	if (ret == -EAGAIN)
+		df->governor_update_pending = true;
 	if (ret)
 		dev_err_ratelimited(d->dev,
 			"Unable to update freq on request %d\n", ret);

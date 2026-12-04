@@ -99,10 +99,16 @@ static int update_devfreq_passive(struct devfreq *devfreq, unsigned long freq)
 {
 	int ret;
 
-	if (!devfreq->governor)
-		return -EINVAL;
-
 	mutex_lock_nested(&devfreq->lock, SINGLE_DEPTH_NESTING);
+
+	if (!devfreq->governor) {
+		mutex_unlock(&devfreq->lock);
+		return -EINVAL;
+	}
+
+	/* This path bypasses update_devfreq(), but must obey its lifetime gate. */
+	if (!devfreq_governor_is_ready(devfreq))
+		goto out;
 
 	ret = devfreq->governor->get_target_freq(devfreq, &freq);
 	if (ret < 0)

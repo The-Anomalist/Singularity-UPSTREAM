@@ -290,6 +290,110 @@ static int devfreq_notify_transition(struct devfreq *devfreq,
 	return 0;
 }
 
+/*
+ * event_lock pins the governor binding. Taking lock before marking the event
+ * drains an update already in progress, but never hold it across callbacks:
+ * events take lock themselves and may drain sysfs, notifiers or monitor work.
+ * Keep an owner, not just a "busy" bit: performance/cdspl3 START and memlat/
+ * bw_hwmon/static_map suspend/resume must be able to update synchronously.
+ */
+static int devfreq_governor_event_locked(struct devfreq *df,
+					const struct devfreq_governor *governor,
+					unsigned int event, void *data,
+					bool set_pm_state)
+{
+	int ret;
+
+	lockdep_assert_held(&df->event_lock);
+
+	mutex_lock(&df->lock);
+	if (event == DEVFREQ_GOV_START) {
+		if (df->governor == governor && df->governor_started) {
+			mutex_unlock(&df->lock);
+			return 0;
+		}
+		df->governor = governor;
+		df->governor_data_detached = false;
+	} else if (!df->governor_started) {
+		if (set_pm_state)
+			df->dev_suspended = event == DEVFREQ_GOV_SUSPEND;
+		mutex_unlock(&df->lock);
+		return event == DEVFREQ_GOV_INTERVAL ? -EINVAL : 0;
+	}
+	df->governor_transition = current;
+	mutex_unlock(&df->lock);
+
+	ret = governor->event_handler(df, event, data);
+
+	mutex_lock(&df->lock);
+	if (event == DEVFREQ_GOV_START) {
+		df->governor_started = !ret;
+		if (ret) {
+			df->governor = NULL;
+			df->governor_data_detached = true;
+			df->stop_polling = true;
+		}
+	} else if (event == DEVFREQ_GOV_STOP && !ret) {
+		/* Keep the binding for a partner STOP followed by START. */
+		df->governor_started = false;
+		df->governor_data_detached = true;
+		df->stop_polling = true;
+	}
+	/* Publish the PM result before admitting another frequency update. */
+	if (set_pm_state && !ret)
+		df->dev_suspended = event == DEVFREQ_GOV_SUSPEND;
+	df->governor_transition = NULL;
+	/*
+	 * A notifier cannot wait for event_lock: STOP may be draining that
+	 * very notifier. Replay its update once data is ready, including for
+	 * non-polling governors such as performance and static_map.
+	 */
+	if (df->governor_update_pending && !df->dev_suspended &&
+	    devfreq_governor_is_ready(df)) {
+		int err = update_devfreq(df);
+
+		if (err)
+			dev_err(&df->dev, "Deferred governor update failed: %d\n",
+				err);
+	}
+	mutex_unlock(&df->lock);
+
+	return ret;
+}
+
+int devfreq_governor_event(struct devfreq *df, const char *name,
+			   unsigned int event)
+{
+	const struct devfreq_governor *governor;
+	int ret;
+
+	if (!df || !name)
+		return -EINVAL;
+	if (event != DEVFREQ_GOV_START && event != DEVFREQ_GOV_STOP &&
+	    event != DEVFREQ_GOV_SUSPEND && event != DEVFREQ_GOV_RESUME)
+		return -EINVAL;
+
+	mutex_lock(&df->event_lock);
+	if (df->removing || !df->governor ||
+	    strcmp(df->governor->name, name))
+		ret = -ENODEV;
+	else {
+		governor = df->governor;
+		ret = devfreq_governor_event_locked(df, governor, event,
+						   NULL, false);
+		if (ret && event == DEVFREQ_GOV_START) {
+			/* A stopped partner remains bound so START can be retried. */
+			mutex_lock(&df->lock);
+			df->governor = governor;
+			mutex_unlock(&df->lock);
+		}
+	}
+	mutex_unlock(&df->event_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(devfreq_governor_event);
+
 /* Load monitoring helper functions for governors use */
 
 /**
@@ -316,6 +420,9 @@ int update_devfreq(struct devfreq *devfreq)
 
 	if (!devfreq->governor)
 		return -EINVAL;
+
+	if (!devfreq_governor_is_ready(devfreq))
+		return -EAGAIN;
 
 	/* Reevaluate the proper frequency */
 	err = devfreq->governor->get_target_freq(devfreq, &freq);
@@ -365,6 +472,7 @@ int update_devfreq(struct devfreq *devfreq)
 			"Couldn't update frequency transition information.\n");
 
 	devfreq->previous_freq = freq;
+	devfreq->governor_update_pending = false;
 	return err;
 }
 EXPORT_SYMBOL(update_devfreq);
@@ -586,6 +694,8 @@ static int devfreq_notifier_call(struct notifier_block *nb, unsigned long type,
 					max_freq : ULONG_MAX;
 
 	err = update_devfreq(devfreq);
+	if (err == -EAGAIN)
+		devfreq->governor_update_pending = true;
 
 out:
 	mutex_unlock(&devfreq->lock);
@@ -781,18 +891,13 @@ struct devfreq *devfreq_add_device(struct device *dev,
 		goto err_init;
 	}
 
-	devfreq->governor = governor;
-	devfreq->governor_data_detached = false;
 	mutex_unlock(&devfreq->lock);
 
-	err = governor->event_handler(devfreq, DEVFREQ_GOV_START,
-				      NULL);
+	err = devfreq_governor_event_locked(devfreq, governor,
+					  DEVFREQ_GOV_START, NULL, false);
 	if (err) {
 		dev_err(dev, "%s: Unable to start governor for the device\n",
 			__func__);
-		mutex_lock(&devfreq->lock);
-		devfreq->governor = NULL;
-		mutex_unlock(&devfreq->lock);
 		mutex_unlock(&devfreq->event_lock);
 		goto err_init;
 	}
@@ -845,8 +950,9 @@ int devfreq_remove_device(struct devfreq *devfreq)
 	devfreq->removing = true;
 
 	if (devfreq->governor) {
-		ret = devfreq->governor->event_handler(devfreq,
-					 DEVFREQ_GOV_STOP, NULL);
+		ret = devfreq_governor_event_locked(devfreq, devfreq->governor,
+						    DEVFREQ_GOV_STOP, NULL,
+						    false);
 		if (ret) {
 			devfreq->removing = false;
 			goto out;
@@ -997,10 +1103,8 @@ int devfreq_suspend_device(struct devfreq *devfreq)
 		return 0;
 	}
 
-	ret = devfreq->governor->event_handler(devfreq,
-				DEVFREQ_GOV_SUSPEND, NULL);
-	if (!ret)
-		devfreq->dev_suspended = true;
+	ret = devfreq_governor_event_locked(devfreq, devfreq->governor,
+					    DEVFREQ_GOV_SUSPEND, NULL, true);
 	mutex_unlock(&devfreq->event_lock);
 	return ret;
 }
@@ -1026,10 +1130,8 @@ int devfreq_resume_device(struct devfreq *devfreq)
 		return 0;
 	}
 
-	ret = devfreq->governor->event_handler(devfreq,
-				DEVFREQ_GOV_RESUME, NULL);
-	if (!ret)
-		devfreq->dev_suspended = false;
+	ret = devfreq_governor_event_locked(devfreq, devfreq->governor,
+					    DEVFREQ_GOV_RESUME, NULL, true);
 	mutex_unlock(&devfreq->event_lock);
 	return ret;
 }
@@ -1074,19 +1176,12 @@ int devfreq_add_governor(struct devfreq_governor *governor)
 		    devfreq->removing)
 			goto next_device;
 
-		mutex_lock(&devfreq->lock);
-		devfreq->governor = governor;
-		devfreq->governor_data_detached = false;
-		mutex_unlock(&devfreq->lock);
-
-		ret = governor->event_handler(devfreq,
-					     DEVFREQ_GOV_START, NULL);
+		ret = devfreq_governor_event_locked(devfreq, governor,
+						    DEVFREQ_GOV_START, NULL,
+						    false);
 		if (ret) {
 			dev_warn(dev, "Governor %s start failed: %d\n",
 				 governor->name, ret);
-			mutex_lock(&devfreq->lock);
-			devfreq->governor = NULL;
-			mutex_unlock(&devfreq->lock);
 		}
 
 next_device:
@@ -1135,8 +1230,9 @@ int devfreq_remove_governor(struct devfreq_governor *governor)
 			continue;
 		}
 
-		err = governor->event_handler(devfreq,
-					      DEVFREQ_GOV_STOP, NULL);
+		err = devfreq_governor_event_locked(devfreq, governor,
+						    DEVFREQ_GOV_STOP, NULL,
+						    false);
 		if (err) {
 			mutex_unlock(&devfreq->event_lock);
 			goto out;
@@ -1217,44 +1313,35 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 		ret = -EINVAL;
 		goto gov_stop_out;
 	}
-	if (df->governor) {
-		ret = df->governor->event_handler(df, DEVFREQ_GOV_STOP, NULL);
+	prev_gov = df->governor;
+	if (prev_gov) {
+		ret = devfreq_governor_event_locked(df, prev_gov,
+						   DEVFREQ_GOV_STOP, NULL, false);
 		if (ret) {
 			dev_warn(dev, "%s: Governor %s not stopped(%d)\n",
 				 __func__, df->governor->name, ret);
 			goto gov_stop_out;
 		}
 	}
-	mutex_lock(&df->lock);
-	prev_gov = df->governor;
-	df->governor = governor;
-	df->governor_data_detached = false;
-	mutex_unlock(&df->lock);
 	strlcpy(df->governor_name, governor->name, DEVFREQ_NAME_LEN);
-	ret = df->governor->event_handler(df, DEVFREQ_GOV_START, NULL);
+	ret = devfreq_governor_event_locked(df, governor, DEVFREQ_GOV_START,
+					    NULL, false);
 	if (ret) {
 		dev_warn(dev, "%s: Governor %s not started(%d)\n",
-			 __func__, df->governor->name, ret);
-		mutex_lock(&df->lock);
-		df->governor = prev_gov;
-		df->governor_data_detached = false;
-		mutex_unlock(&df->lock);
+			 __func__, governor->name, ret);
 
 		if (prev_gov) {
 			int rollback_ret;
 
 			strlcpy(df->governor_name, prev_gov->name,
 				DEVFREQ_NAME_LEN);
-			rollback_ret = prev_gov->event_handler(
-				df, DEVFREQ_GOV_START, NULL);
+			rollback_ret = devfreq_governor_event_locked(
+				df, prev_gov, DEVFREQ_GOV_START, NULL, false);
 
 			if (rollback_ret) {
 				dev_err(dev,
 					"Governor %s rollback failed: %d\n",
 					prev_gov->name, rollback_ret);
-				mutex_lock(&df->lock);
-				df->governor = NULL;
-				mutex_unlock(&df->lock);
 			}
 		}
 	}
@@ -1367,8 +1454,8 @@ static ssize_t polling_interval_store(struct device *dev,
 	} else if (!df->governor) {
 		ret = -EINVAL;
 	} else {
-		ret = df->governor->event_handler(
-			df, DEVFREQ_GOV_INTERVAL, &value);
+		ret = devfreq_governor_event_locked(
+			df, df->governor, DEVFREQ_GOV_INTERVAL, &value, false);
 		if (!ret)
 			ret = count;
 	}

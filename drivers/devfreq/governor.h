@@ -15,6 +15,7 @@
 #define _GOVERNOR_H
 
 #include <linux/devfreq.h>
+#include <linux/sched.h>
 
 #define to_devfreq(DEV)	container_of((DEV), struct devfreq, dev)
 
@@ -42,7 +43,14 @@
  *                      init and exit, opp changes out of devfreq, suspend
  *                      and resume of per device devfreq during device idle.
  *
- * Note that the callbacks are called with devfreq->lock locked by devfreq.
+ * get_target_freq is called with devfreq->lock held. event_handler is called
+ * with event_lock held and devfreq->lock released. The event task may acquire
+ * devfreq->lock and call update_devfreq() once its private data is ready.
+ * Other tasks' updates are rejected until the event completes. START failure
+ * must unwind any resources it initialized; STOP failure must retain a usable
+ * governor. Sysfs removal and synchronous worker/notifier draining must run
+ * without devfreq->lock held. Governor sysfs callbacks must not acquire
+ * event_lock.
  */
 struct devfreq_governor {
 	struct list_head node;
@@ -63,6 +71,21 @@ extern void devfreq_interval_update(struct devfreq *devfreq,
 
 extern int devfreq_add_governor(struct devfreq_governor *governor);
 extern int devfreq_remove_governor(struct devfreq_governor *governor);
+
+/* For asynchronous partner events: validate the binding under event_lock. */
+extern int devfreq_governor_event(struct devfreq *df, const char *name,
+				 unsigned int event);
+
+static inline bool devfreq_governor_is_ready(struct devfreq *df)
+{
+	lockdep_assert_held(&df->lock);
+
+	if (!df->governor || df->governor_data_detached)
+		return false;
+	if (df->governor_transition)
+		return df->governor_transition == current;
+	return df->governor_started;
+}
 
 extern int devfreq_update_status(struct devfreq *devfreq, unsigned long freq);
 

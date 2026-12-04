@@ -35,6 +35,7 @@
 
 struct devfreq;
 struct devfreq_governor;
+struct task_struct;
 
 /**
  * struct devfreq_dev_status - Data given from devfreq user device to
@@ -139,11 +140,9 @@ struct devfreq_dev_profile {
  *
  * This structure stores the devfreq information for a give device.
  *
- * Note that when a governor accesses entries in struct devfreq in its
- * functions except for the context of callbacks defined in struct
- * devfreq_governor, the governor should protect its access with the
- * struct mutex lock in struct devfreq. A governor may use this mutex
- * to protect its own private data in void *data as well.
+ * Frequency updates and private data access are protected by lock.
+ * Governor events are serialized by event_lock, without lock held across
+ * the callback. Events may take lock internally for synchronous updates.
  */
 struct devfreq {
 	struct list_head node;
@@ -179,6 +178,12 @@ struct devfreq {
 	bool removing;
 	/* Protected by lock; private governor data is unavailable. */
 	bool governor_data_detached;
+	/* Protected by lock; START has completed successfully. */
+	bool governor_started;
+	/* Protected by lock; only this task may update during an event. */
+	struct task_struct *governor_transition;
+	/* Protected by lock; a notifier update needs replay after the event. */
+	bool governor_update_pending;
 };
 
 struct devfreq_freqs {

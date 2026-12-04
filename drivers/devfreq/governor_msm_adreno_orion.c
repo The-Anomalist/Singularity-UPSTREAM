@@ -751,9 +751,9 @@ static int tz_notify(struct notifier_block *nb, unsigned long type, void *devp)
 		}
 		break;
 	case ADRENO_DEVFREQ_NOTIFY_SUBMIT:
-		if (devfreq->data)
-			tz_mark_submit_boost(devfreq->data);
 		mutex_lock(&devfreq->lock);
+		if (devfreq_governor_is_ready(devfreq) && devfreq->data)
+			tz_mark_submit_boost(devfreq->data);
 		result = update_devfreq(devfreq);
 		mutex_unlock(&devfreq->lock);
 		if (partner_gpu_profile && partner_gpu_profile->bus_devfreq) {
@@ -948,10 +948,8 @@ static void _do_partner_event(struct work_struct *work, unsigned int event)
 
 	bus_devfreq = partner_gpu_profile->bus_devfreq;
 
-	if (bus_devfreq != NULL &&
-		bus_devfreq->governor &&
-		bus_devfreq->governor->event_handler)
-		bus_devfreq->governor->event_handler(bus_devfreq, event, NULL);
+	if (bus_devfreq)
+		devfreq_governor_event(bus_devfreq, "gpubw_mon", event);
 }
 
 static void do_partner_start_event(struct work_struct *work)
