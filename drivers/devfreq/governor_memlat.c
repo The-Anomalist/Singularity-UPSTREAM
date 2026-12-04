@@ -54,6 +54,7 @@ struct memlat_node {
 	void *orig_data;
 	struct memlat_hwmon *hw;
 	struct devfreq_governor *gov;
+	const struct attribute_group *attr_grp;
 	unsigned long resume_freq;
 };
 
@@ -63,6 +64,81 @@ static DEFINE_MUTEX(list_lock);
 static int memlat_use_cnt;
 static int compute_use_cnt;
 static DEFINE_MUTEX(state_lock);
+
+/*
+ * Attribute callbacks take only df->lock, just like governor updates. Never
+ * take event_lock here: STOP holds it while sysfs_remove_group() drains active
+ * callbacks. The group exists only while df->data owns this memlat_node, and
+ * removal drains all callbacks before STOP restores the original data.
+ */
+#define show_attr(name) \
+static ssize_t show_##name(struct device *dev,				\
+			struct device_attribute *attr, char *buf)	\
+{									\
+	struct devfreq *df = to_devfreq(dev);				\
+	struct memlat_node *node;					\
+	ssize_t ret;							\
+									\
+	mutex_lock(&df->lock);						\
+	node = df->data;							\
+	ret = scnprintf(buf, PAGE_SIZE, "%u\n", node->name);		\
+	mutex_unlock(&df->lock);						\
+	return ret;							\
+}
+
+#define store_attr(name, _min, _max) \
+static ssize_t store_##name(struct device *dev,				\
+			struct device_attribute *attr, const char *buf,	\
+			size_t count)					\
+{									\
+	struct devfreq *df = to_devfreq(dev);				\
+	struct memlat_node *node;					\
+	unsigned int val;						\
+	int ret;							\
+									\
+	ret = kstrtouint(buf, 10, &val);					\
+	if (ret)							\
+		return ret;						\
+	val = max(val, _min);						\
+	val = min(val, _max);						\
+	mutex_lock(&df->lock);						\
+	node = df->data;							\
+	node->name = val;						\
+	mutex_unlock(&df->lock);						\
+	return count;							\
+}
+
+#define gov_attr(__attr, min, max)	\
+show_attr(__attr)			\
+store_attr(__attr, min, max)		\
+static DEVICE_ATTR(__attr, 0644, show_##__attr, store_##__attr)
+
+static ssize_t freq_map_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct devfreq *df = to_devfreq(dev);
+	struct memlat_node *node;
+	struct core_dev_map *map;
+	unsigned int cnt = 0;
+
+	mutex_lock(&df->lock);
+	node = df->data;
+	map = node->hw->freq_map;
+
+	cnt += scnprintf(buf, PAGE_SIZE, "Core freq (MHz)\tDevice BW\n");
+	while (map->core_mhz && cnt < PAGE_SIZE) {
+		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%15u\t%9u\n",
+				 map->core_mhz, map->target_freq);
+		map++;
+	}
+	if (cnt < PAGE_SIZE)
+		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "\n");
+
+	mutex_unlock(&df->lock);
+	return cnt;
+}
+
+static DEVICE_ATTR_RO(freq_map);
 
 static unsigned long core_to_dev_freq(struct memlat_node *node,
 		unsigned long coref)
@@ -215,7 +291,15 @@ static int gov_start(struct devfreq *df)
 	if (ret)
 		goto err_start;
 
+	/* Creation may drain partially published files on failure. */
+	ret = sysfs_create_group(&df->dev.kobj, node->attr_grp);
+	if (ret)
+		goto err_sysfs;
+
 	return 0;
+
+err_sysfs:
+	stop_monitor(df);
 err_start:
 	mutex_lock(&df->lock);
 	df->governor_data_detached = true;
@@ -296,6 +380,8 @@ static void gov_stop(struct devfreq *df)
 	struct memlat_node *node = df->data;
 	struct memlat_hwmon *hw = node->hw;
 
+	/* Drain callbacks without df->lock or any HW monitor lock held. */
+	sysfs_remove_group(&df->dev.kobj, node->attr_grp);
 	stop_monitor(df);
 
 	mutex_lock(&df->lock);
@@ -496,6 +582,41 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	return 0;
 }
 
+gov_attr(ratio_ceil, 1U, 20000U);
+gov_attr(stall_floor, 0U, 100U);
+gov_attr(wb_pct_thres, 0U, 100U);
+gov_attr(wb_filter_ratio, 0U, 50000U);
+gov_attr(boost_pct, 0U, 100U);
+gov_attr(boost_stall_floor, 0U, 100U);
+gov_attr(boost_wb_pct, 0U, 100U);
+
+static struct attribute *memlat_dev_attr[] = {
+	&dev_attr_ratio_ceil.attr,
+	&dev_attr_stall_floor.attr,
+	&dev_attr_wb_pct_thres.attr,
+	&dev_attr_wb_filter_ratio.attr,
+	&dev_attr_boost_pct.attr,
+	&dev_attr_boost_stall_floor.attr,
+	&dev_attr_boost_wb_pct.attr,
+	&dev_attr_freq_map.attr,
+	NULL,
+};
+
+static struct attribute *compute_dev_attr[] = {
+	&dev_attr_freq_map.attr,
+	NULL,
+};
+
+static const struct attribute_group memlat_dev_attr_group = {
+	.name = "mem_latency",
+	.attrs = memlat_dev_attr,
+};
+
+static const struct attribute_group compute_dev_attr_group = {
+	.name = "compute",
+	.attrs = compute_dev_attr,
+};
+
 #define MIN_MS	0U
 #define MAX_MS	500U
 static int devfreq_memlat_ev_handler(struct devfreq *df,
@@ -637,7 +758,8 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 
 static struct memlat_node *register_common(struct device *dev,
 					   struct memlat_hwmon *hw,
-					   struct devfreq_governor *gov)
+					   struct devfreq_governor *gov,
+					   const struct attribute_group *grp)
 {
 	struct memlat_node *node;
 	struct device_node *of_child;
@@ -662,6 +784,7 @@ static struct memlat_node *register_common(struct device *dev,
 	node->perf_increase_pct = 50;
 	node->hw = hw;
 	node->gov = gov;
+	node->attr_grp = grp;
 
 	if (hw->get_child_of_node) {
 		of_child = hw->get_child_of_node(dev);
@@ -696,7 +819,8 @@ int register_compute(struct device *dev, struct memlat_hwmon *hw)
 	struct memlat_node *node;
 	int ret = 0;
 
-	node = register_common(dev, hw, &devfreq_gov_compute);
+	node = register_common(dev, hw, &devfreq_gov_compute,
+			       &compute_dev_attr_group);
 	if (IS_ERR(node)) {
 		ret = PTR_ERR(node);
 		goto out;
@@ -725,7 +849,8 @@ int register_memlat(struct device *dev, struct memlat_hwmon *hw)
 	struct memlat_node *node;
 	int ret = 0;
 
-	node = register_common(dev, hw, &devfreq_gov_memlat);
+	node = register_common(dev, hw, &devfreq_gov_memlat,
+			       &memlat_dev_attr_group);
 	if (IS_ERR(node)) {
 		ret = PTR_ERR(node);
 		goto out;
