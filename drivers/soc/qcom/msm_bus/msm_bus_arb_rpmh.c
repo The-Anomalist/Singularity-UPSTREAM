@@ -526,6 +526,9 @@ static void bcm_update_bus_req(struct device *dev, int ctx)
 		if (!bcm_dev)
 			goto exit_bcm_update_bus_req;
 
+		/* Each BCM has independent members and normalization metadata. */
+		max_ab = 0;
+		max_ib = 0;
 		lnode_idx = cur_dev->node_info->bcm_req_idx[i];
 		bcm_dev->lnode_list[lnode_idx].lnode_ib[ctx] =
 			msm_bus_div64(cur_dev->node_bw[ctx].max_ib *
@@ -601,6 +604,8 @@ static void bcm_query_bus_req(struct device *dev, int ctx)
 		if (!bcm_dev)
 			goto exit_bcm_query_bus_req;
 
+		max_query_ab = 0;
+		max_query_ib = 0;
 		lnode_idx = cur_dev->node_info->bcm_req_idx[i];
 		bcm_dev->lnode_list[lnode_idx].query_ib[ctx] =
 			msm_bus_div64(cur_dev->node_bw[ctx].max_query_ib *
@@ -1743,6 +1748,52 @@ exit_update_context:
 	return ret;
 }
 
+/*
+ * Some clients (including devbw) rewrite usecase vectors in place. An index
+ * identifies a buffer, not its contents, especially after a failed commit.
+ * Compare against the staged lnode votes, not the caller-owned vector cache.
+ * The arbitration lock protects the client and its source lnodes.
+ */
+static bool client_bw_unchanged(struct msm_bus_client *client,
+				unsigned int index)
+{
+	struct msm_bus_scale_pdata *pdata = client->pdata;
+	int i;
+
+	if (!pdata->usecase || !client->src_devs || !client->src_pnode ||
+	    !pdata->usecase[index].vectors ||
+	    !pdata->usecase[0].vectors ||
+	    pdata->usecase[index].num_paths <= 0 ||
+	    pdata->usecase[index].num_paths != pdata->usecase[0].num_paths)
+		return false;
+
+	for (i = 0; i < pdata->usecase[index].num_paths; i++) {
+		struct msm_bus_node_device_type *node;
+		struct msm_bus_vectors *vec = &pdata->usecase[index].vectors[i];
+		struct link_node *link;
+		int ctx = pdata->active_only ? ACTIVE_CTX : DUAL_CTX;
+		int other = pdata->active_only ? DUAL_CTX : ACTIVE_CTX;
+		int idx = client->src_pnode[i];
+
+		if (vec->src != pdata->usecase[0].vectors[i].src ||
+		    vec->dst != pdata->usecase[0].vectors[i].dst)
+			return false;
+		if (IS_ERR_OR_NULL(client->src_devs[i]))
+			return false;
+		node = to_msm_bus_node(client->src_devs[i]);
+		if (!node || !node->lnode_list ||
+		    idx < 0 || idx >= node->num_lnodes)
+			return false;
+		link = &node->lnode_list[idx];
+		if (link->lnode_ab[ctx] != vec->ab ||
+		    link->lnode_ib[ctx] != vec->ib ||
+		    link->lnode_ab[other] || link->lnode_ib[other])
+			return false;
+	}
+
+	return true;
+}
+
 static int update_request_adhoc(uint32_t cl, unsigned int index)
 {
 	int ret = 0;
@@ -1782,7 +1833,8 @@ static int update_request_adhoc(uint32_t cl, unsigned int index)
 		goto exit_update_request;
 	}
 
-	if (client->curr == index) {
+	if (client->curr == index &&
+	    (pdata->alc || client_bw_unchanged(client, index))) {
 		ret = commit_data();
 		MSM_BUS_DBG("%s: Not updating client request idx %d unchanged",
 				__func__, index);

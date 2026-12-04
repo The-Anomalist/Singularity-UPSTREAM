@@ -701,6 +701,25 @@ static struct devfreq_governor devfreq_gov_compute = {
 };
 
 #define NUM_COLS	2
+
+static int memlat_parse_ratio_ceil(struct device *dev, unsigned int *ratio)
+{
+	u32 value;
+	int ret;
+
+	if (!of_find_property(dev->of_node, "qcom,ratio-ceil", NULL))
+		return 0;
+
+	ret = of_property_read_u32(dev->of_node, "qcom,ratio-ceil", &value);
+	if (ret)
+		return ret;
+	if (!value || value > 20000U)
+		return -EINVAL;
+
+	*ratio = value;
+	return 0;
+}
+
 static struct core_dev_map *init_core_dev_map(struct device *dev,
 					struct device_node *of_node,
 					char *prop_name)
@@ -763,6 +782,7 @@ static struct memlat_node *register_common(struct device *dev,
 {
 	struct memlat_node *node;
 	struct device_node *of_child;
+	int ret;
 
 	if (!hw->dev && !hw->of_node)
 		return ERR_PTR(-EINVAL);
@@ -772,6 +792,12 @@ static struct memlat_node *register_common(struct device *dev,
 		return ERR_PTR(-ENOMEM);
 
 	node->ratio_ceil = 10;
+	/* Platform defaults must not depend on a userspace boot-time write. */
+	ret = memlat_parse_ratio_ceil(dev, &node->ratio_ceil);
+	if (ret) {
+		dev_err(dev, "Invalid memlat ratio ceiling: %d\n", ret);
+		return ERR_PTR(ret);
+	}
 	node->wb_pct_thres = 100;
 	node->wb_filter_ratio = 25000;
 	/* React early to memory stalls and writeback-heavy sequential I/O. */

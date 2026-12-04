@@ -39,6 +39,13 @@ Optional properties:
 				specified.
 - qcom,ddr-type:		Optional property indicates ddr type which can support
 				different frequencies for a given target.
+- qcom,ratio-ceil:		Initial instruction/cache-miss ratio ceiling for
+				this monitor. Valid range is 1 to 20000; defaults
+				to 10 when absent. This is a qualification limit,
+				not a minimum frequency or bandwidth request.
+				The writable mem_latency/ratio_ceil sysfs
+				attribute can override it after registration.
+				Place this on the monitor, not a DDR map child.
 
 Example:
 
