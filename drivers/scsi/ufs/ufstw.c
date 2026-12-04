@@ -42,6 +42,7 @@
 #include "ufstw.h"
 
 static int ufstw_create_sysfs(struct ufsf_feature *ufsf, struct ufstw_lu *tw);
+static void ufstw_release_lu(struct ufstw_lu *tw);
 static int create_wbfn_enable(void);
 static void remove_wbfn_enable(void);
 static int create_wbfn_dynamic_tw_enable(void);
@@ -272,7 +273,12 @@ static void ufstw_switch_disable_state(struct ufstw_lu *tw)
 	mutex_unlock(&tw->sysfs_lock);
 
 	if (tw->tw_enable) {
-		pm_runtime_get_sync(tw->ufsf->hba->dev);
+		err = pm_runtime_get_sync(tw->ufsf->hba->dev);
+		if (err < 0) {
+			pm_runtime_put_noidle(tw->ufsf->hba->dev);
+			WARN_MSG("TW lifetime protection resume failed: %d", err);
+			return;
+		}
 		err = ufstw_clear_lu_flag(tw, QUERY_FLAG_IDN_WB_EN,
 					  &tw->tw_enable);
 		pm_runtime_put_sync(tw->ufsf->hba->dev);
@@ -325,7 +331,11 @@ static void ufstw_lifetime_work_fn(struct work_struct *work)
 	if (ufstw_is_not_present(tw->ufsf))
 		return;
 
-	pm_runtime_get_sync(tw->ufsf->hba->dev);
+	ret = pm_runtime_get_sync(tw->ufsf->hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(tw->ufsf->hba->dev);
+		return;
+	}
 	ret = ufstw_read_lu_attr(tw, QUERY_ATTR_IDN_WB_BUFF_LIFE_TIME_EST,
 				 &tw->lifetime_est);
 	pm_runtime_put_sync(tw->ufsf->hba->dev);
@@ -339,7 +349,8 @@ void ufstw_prep_fn(struct ufsf_feature *ufsf, struct ufshcd_lrb *lrbp)
 {
 	struct ufstw_lu *tw;
 
-	if (!lrbp || !ufsf_is_valid_lun(lrbp->lun))
+	if (!lrbp || !lrbp->cmd || !lrbp->cmd->request ||
+	    !ufsf_is_valid_lun(lrbp->lun))
 		return;
 
 	if (!ufstw_is_write_lrbp(lrbp))
@@ -347,7 +358,9 @@ void ufstw_prep_fn(struct ufsf_feature *ufsf, struct ufshcd_lrb *lrbp)
 
 	ufsf_para.total_write_secs += blk_rq_sectors(lrbp->cmd->request);
 
-	tw = ufsf->tw_lup[lrbp->lun];
+	tw = ufsf->tw_lup[
+		ufsf->tw_dev_info.tw_buf_type == TW_BUF_TYPE_SHARED ?
+		0 : lrbp->lun];
 	if (!tw)
 		return;
 
@@ -562,39 +575,54 @@ static inline void ufstw_print_lu_flag_attr(struct ufstw_lu *tw)
 		 tw->lifetime_est);
 }
 
-static inline void ufstw_lu_update(struct ufstw_lu *tw)
+static inline int ufstw_lu_update(struct ufstw_lu *tw)
 {
+	int ret;
+
 	/* Flag */
-	pm_runtime_get_sync(tw->ufsf->hba->dev);
-	if (ufstw_read_lu_flag(tw, QUERY_FLAG_IDN_WB_EN, &tw->tw_enable))
+	ret = pm_runtime_get_sync(tw->ufsf->hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(tw->ufsf->hba->dev);
+		return ret;
+	}
+	ret = ufstw_read_lu_flag(tw, QUERY_FLAG_IDN_WB_EN, &tw->tw_enable);
+	if (ret)
 		goto error_put;
 
-	if (ufstw_read_lu_flag(tw, QUERY_FLAG_IDN_WB_BUFF_FLUSH_EN,
-			       &tw->flush_enable))
+	ret = ufstw_read_lu_flag(tw, QUERY_FLAG_IDN_WB_BUFF_FLUSH_EN,
+			       &tw->flush_enable);
+	if (ret)
 		goto error_put;
 
-	if (ufstw_read_lu_flag(tw, QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8,
-			       &tw->flush_during_hibern_enter))
+	ret = ufstw_read_lu_flag(tw, QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8,
+			       &tw->flush_during_hibern_enter);
+	if (ret)
 		goto error_put;
 
 	/* Attribute */
-	if (ufstw_read_lu_attr(tw, QUERY_ATTR_IDN_WB_FLUSH_STATUS,
-			       &tw->flush_status))
+	ret = ufstw_read_lu_attr(tw, QUERY_ATTR_IDN_WB_FLUSH_STATUS,
+			       &tw->flush_status);
+	if (ret)
 		goto error_put;
 
-	if (ufstw_read_lu_attr(tw, QUERY_ATTR_IDN_AVAIL_WB_BUFF_SIZE,
-			       &tw->available_buffer_size))
+	ret = ufstw_read_lu_attr(tw, QUERY_ATTR_IDN_AVAIL_WB_BUFF_SIZE,
+			       &tw->available_buffer_size);
+	if (ret)
 		goto error_put;
 
-	ufstw_read_lu_attr(tw, QUERY_ATTR_IDN_WB_BUFF_LIFE_TIME_EST,
+	ret = ufstw_read_lu_attr(tw, QUERY_ATTR_IDN_WB_BUFF_LIFE_TIME_EST,
 			   &tw->lifetime_est);
 error_put:
 	pm_runtime_put_sync(tw->ufsf->hba->dev);
+	return ret;
 }
 
 int ufstw_enable_tw_lun(struct ufstw_lu *tw, bool enable)
 {
 	ssize_t ret = 0;
+
+	if (ufstw_is_not_present(tw->ufsf))
+		return -ENODEV;
 
 	if (!tw->dynamic_tw_enable) {
 		return 0;
@@ -602,17 +630,15 @@ int ufstw_enable_tw_lun(struct ufstw_lu *tw, bool enable)
 
 	/* mutex_lock(&tw->mode_lock); */
 	if (enable) {
-		if (ufstw_set_lu_flag_dynamic_tw(tw, QUERY_FLAG_IDN_WB_EN,
-						 &tw->tw_enable)) {
-			ret = -EINVAL;
+		ret = ufstw_set_lu_flag_dynamic_tw(tw, QUERY_FLAG_IDN_WB_EN,
+						 &tw->tw_enable);
+		if (ret)
 			goto failed;
-		}
 	} else {
-		if (ufstw_clear_lu_flag_dynamic_tw(tw, QUERY_FLAG_IDN_WB_EN,
-						   &tw->tw_enable)) {
-			ret = -EINVAL;
+		ret = ufstw_clear_lu_flag_dynamic_tw(tw, QUERY_FLAG_IDN_WB_EN,
+						   &tw->tw_enable);
+		if (ret)
 			goto failed;
-		}
 	}
 
 failed:
@@ -656,8 +682,11 @@ static int ufstw_lu_init(struct ufsf_feature *ufsf, int lun)
 
 	tw->ufsf = ufsf;
 	spin_lock_init(&tw->lifetime_lock);
+	mutex_init(&tw->sysfs_lock);
 
-	ufstw_lu_update(tw);
+	ret = ufstw_lu_update(tw);
+	if (ret)
+		goto err_out;
 
 	ret = ufstw_check_lifetime_not_guarantee(tw);
 	if (ret)
@@ -670,7 +699,11 @@ static int ufstw_lu_init(struct ufsf_feature *ufsf, int lun)
 	ufstw_init_lu_jobs(tw);
 
 #if defined(CONFIG_UFSTW_BOOT_ENABLED)
-	pm_runtime_get_sync(ufsf->hba->dev);
+	ret = pm_runtime_get_sync(ufsf->hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(ufsf->hba->dev);
+		goto err_out;
+	}
 	ufstw_set_lu_flag(tw, QUERY_FLAG_IDN_WB_EN, &tw->tw_enable);
 
 #if defined(CONFIG_UFSTW_BOOT_FLUSH_DURING_HIBERN8)
@@ -699,7 +732,10 @@ void ufstw_init(struct ufsf_feature *ufsf)
 			ERR_MSG("tw_lup memory allocation failed");
 			goto out;
 		}
-		BUG_ON(ufsf->tw_lup[0]->lun != TW_LU_SHARED);
+		if (ufsf->tw_lup[0]->lun != TW_LU_SHARED) {
+			ERR_MSG("Invalid shared TurboWrite LU");
+			goto out_free_mem;
+		}
 
 		ret = ufstw_lu_init(ufsf, TW_LU_SHARED);
 		if (ret)
@@ -742,8 +778,10 @@ void ufstw_init(struct ufsf_feature *ufsf)
 out_free_mem:
 	seq_scan_lu(lun)
 	{
-		kfree(ufsf->tw_lup[lun]);
+		struct ufstw_lu *tw = ufsf->tw_lup[lun];
+
 		ufsf->tw_lup[lun] = NULL;
+		ufstw_release_lu(tw);
 	}
 out:
 	ERR_MSG("Turbo write intialization failed");
@@ -751,13 +789,21 @@ out:
 	ufstw_set_state(ufsf, TW_FAILED);
 }
 
-static inline void ufstw_remove_sysfs(struct ufstw_lu *tw)
+static void ufstw_release_lu(struct ufstw_lu *tw)
 {
-	int ret;
+	if (!tw)
+		return;
 
-	ret = kobject_uevent(&tw->kobj, KOBJ_REMOVE);
-	INFO_MSG("kobject removed (%d)", ret);
-	kobject_del(&tw->kobj);
+	if (tw->kobj_initialized) {
+		if (tw->sysfs_added) {
+			kobject_uevent(&tw->kobj, KOBJ_REMOVE);
+			kobject_del(&tw->kobj);
+			tw->sysfs_added = false;
+		}
+		kobject_put(&tw->kobj);
+	} else {
+		kfree(tw);
+	}
 }
 
 void ufstw_remove(struct ufsf_feature *ufsf)
@@ -765,33 +811,20 @@ void ufstw_remove(struct ufsf_feature *ufsf)
 	struct ufstw_lu *tw;
 	int lun;
 
-	dump_stack();
-	INFO_MSG("start release");
-
 	ufstw_set_state(ufsf, TW_FAILED);
 
-	if (ufsf->tw_dev_info.tw_buf_type == TW_BUF_TYPE_SHARED) {
-		tw = ufsf->tw_lup[0];
-		INFO_MSG("ufstw_lu[shared] %p", tw);
-		ufsf->tw_lup[0] = NULL;
-		ufstw_cancel_lu_jobs(tw);
-		ufstw_remove_sysfs(tw);
-		kfree(tw);
-	} else {
-		remove_wbfn_enable();
-		remove_wbfn_dynamic_tw_enable();
-		seq_scan_lu(lun)
-		{
-			tw = ufsf->tw_lup[lun];
-			INFO_MSG("ufstw_lu[%d] %p", lun, tw);
+	remove_wbfn_enable();
+	remove_wbfn_dynamic_tw_enable();
 
-			if (!tw)
-				continue;
-			ufsf->tw_lup[lun] = NULL;
-			ufstw_cancel_lu_jobs(tw);
-			ufstw_remove_sysfs(tw);
-			kfree(tw);
-		}
+	seq_scan_lu(lun)
+	{
+		tw = ufsf->tw_lup[lun];
+		if (!tw)
+			continue;
+
+		ufsf->tw_lup[lun] = NULL;
+		ufstw_cancel_lu_jobs(tw);
+		ufstw_release_lu(tw);
 	}
 
 	INFO_MSG("end release");
@@ -889,7 +922,11 @@ void ufstw_reset(struct ufsf_feature *ufsf, bool resume)
 	{                                                                    \
 		int ret;                                                     \
                                                                              \
-		pm_runtime_get_sync(tw->ufsf->hba->dev);                     \
+		ret = pm_runtime_get_sync(tw->ufsf->hba->dev); \
+		if (ret < 0) { \
+			pm_runtime_put_noidle(tw->ufsf->hba->dev); \
+			return ret; \
+		} \
 		if (ufstw_is_not_present(tw->ufsf)) {                        \
 			pm_runtime_put_sync(tw->ufsf->hba->dev);             \
 			return -ENODEV;                                      \
@@ -898,7 +935,7 @@ void ufstw_reset(struct ufsf_feature *ufsf, bool resume)
 		ret = ufstw_read_lu_##_query(tw, _IDN, &tw->_name);          \
 		pm_runtime_put_sync(tw->ufsf->hba->dev);                     \
 		if (ret)                                                     \
-			return -ENODEV;                                      \
+			return ret;                                      \
                                                                              \
 		INFO_MSG("read " #_query " " #_name " %u (0x%X)", tw->_name, \
 			 tw->_name);                                         \
@@ -922,22 +959,25 @@ void ufstw_reset(struct ufsf_feature *ufsf, bool resume)
 			return -EINVAL;                                \
                                                                        \
 		INFO_MSG("val %lu", val);                              \
-		pm_runtime_get_sync(tw->ufsf->hba->dev);               \
+		ret = pm_runtime_get_sync(tw->ufsf->hba->dev); \
+		if (ret < 0) { \
+			pm_runtime_put_noidle(tw->ufsf->hba->dev); \
+			return ret; \
+		} \
 		if (ufstw_is_not_present(tw->ufsf)) {                  \
 			pm_runtime_put_sync(tw->ufsf->hba->dev);       \
 			return -ENODEV;                                \
 		}                                                      \
                                                                        \
-		if (val) {                                             \
-			if (ufstw_set_lu_flag(tw, _IDN, &tw->_name))   \
-				ret = -ENODEV;                         \
-		} else {                                               \
-			if (ufstw_clear_lu_flag(tw, _IDN, &tw->_name)) \
-				ret = -ENODEV;                         \
-		}                                                      \
-		pm_runtime_put_sync(tw->ufsf->hba->dev);               \
-                                                                       \
-		INFO_MSG(#_name " query success");                     \
+		if (val) \
+			ret = ufstw_set_lu_flag(tw, _IDN, &tw->_name); \
+		else \
+			ret = ufstw_clear_lu_flag(tw, _IDN, &tw->_name); \
+		pm_runtime_put_sync(tw->ufsf->hba->dev); \
+		if (ret) \
+			return ret; \
+		ret = count; \
+		INFO_MSG(#_name " query success"); \
 		return ret;                                            \
 	}
 
@@ -1018,9 +1058,17 @@ static const struct sysfs_ops ufstw_sysfs_ops = {
 	.store = ufstw_attr_store,
 };
 
+static void ufstw_kobj_release(struct kobject *kobj)
+{
+	struct ufstw_lu *tw;
+
+	tw = container_of(kobj, struct ufstw_lu, kobj);
+	kfree(tw);
+}
+
 static struct kobj_type ufstw_ktype = {
 	.sysfs_ops = &ufstw_sysfs_ops,
-	.release = NULL,
+	.release = ufstw_kobj_release,
 };
 
 static int ufstw_create_sysfs(struct ufsf_feature *ufsf, struct ufstw_lu *tw)
@@ -1033,7 +1081,7 @@ static int ufstw_create_sysfs(struct ufsf_feature *ufsf, struct ufstw_lu *tw)
 	tw->sysfs_entries = ufstw_sysfs_entries;
 
 	kobject_init(&tw->kobj, &ufstw_ktype);
-	mutex_init(&tw->sysfs_lock);
+	tw->kobj_initialized = true;
 
 	if (tw->lun == TW_LU_SHARED) {
 		snprintf(lun_str, 6, "ufstw");
@@ -1043,8 +1091,9 @@ static int ufstw_create_sysfs(struct ufsf_feature *ufsf, struct ufstw_lu *tw)
 		INFO_MSG("ufstw creates sysfs ufstw_lu%d", tw->lun);
 	}
 
-	err = kobject_add(&tw->kobj, kobject_get(&dev->kobj), lun_str);
+	err = kobject_add(&tw->kobj, &dev->kobj, lun_str);
 	if (!err) {
+		tw->sysfs_added = true;
 		for (entry = tw->sysfs_entries; entry->attr.name != NULL;
 		     entry++) {
 			if (tw->lun == TW_LU_SHARED)
@@ -1068,10 +1117,9 @@ static int ufstw_create_sysfs(struct ufsf_feature *ufsf, struct ufstw_lu *tw)
 
 	return err;
 kobj_del:
-	err = kobject_uevent(&tw->kobj, KOBJ_REMOVE);
-	INFO_MSG("kobject removed (%d)", err);
 	kobject_del(&tw->kobj);
-	return -EINVAL;
+	tw->sysfs_added = false;
+	return err;
 }
 
 static inline void wbfn_enable_ctrl(struct ufstw_lu *tw, long val)
@@ -1108,7 +1156,7 @@ static ssize_t wbfn_enable_write(struct file *filp, const char *ubuf,
 	else if (buf[0] == '1')
 		val = 1;
 	else
-		val = 64;
+		return -EINVAL;
 
 	seq_scan_lu(lun)
 	{
@@ -1197,7 +1245,7 @@ static ssize_t wbfn_dynamic_tw_enable_write(struct file *filp, const char *ubuf,
 	else if (buf[0] == '1')
 		val = 1;
 	else
-		val = 64;
+		return -EINVAL;
 
 	seq_scan_lu(lun)
 	{

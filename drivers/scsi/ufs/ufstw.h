@@ -104,6 +104,8 @@ struct ufstw_lu {
 
 	/* for sysfs */
 	struct kobject kobj;
+	bool kobj_initialized;
+	bool sysfs_added;
 	struct mutex sysfs_lock;
 	struct ufstw_sysfs_entry *sysfs_entries;
 

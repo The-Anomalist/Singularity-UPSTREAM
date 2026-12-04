@@ -512,14 +512,14 @@ static void ufshcd_resume_clkscaling(struct ufs_hba *hba);
 static void ufshcd_suspend_clkscaling(struct ufs_hba *hba);
 static void __ufshcd_suspend_clkscaling(struct ufs_hba *hba);
 #if defined(CONFIG_UFSFEATURE)
-void ufshcd_hold_all(struct ufs_hba *hba);
+int ufshcd_hold_all(struct ufs_hba *hba);
 void ufshcd_release_all(struct ufs_hba *hba);
 #else
-static void ufshcd_hold_all(struct ufs_hba *hba);
+static int ufshcd_hold_all(struct ufs_hba *hba);
 static void ufshcd_release_all(struct ufs_hba *hba);
 #endif
 static void ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba);
-static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba);
+static int ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba);
 static int ufshcd_devfreq_target(struct device *dev,
 				unsigned long *freq, u32 flags);
 static int ufshcd_devfreq_get_dev_status(struct device *dev,
@@ -581,18 +581,19 @@ EXPORT_SYMBOL(ufshcd_scsi_block_requests);
 
 static int ufshcd_device_reset_ctrl(struct ufs_hba *hba, bool ctrl)
 {
+	struct pinctrl_state *state;
 	int ret = 0;
 
 	if (!hba->pctrl)
 		return 0;
 
 	/* Assert reset if ctrl == true */
-	if (ctrl)
-		ret = pinctrl_select_state(hba->pctrl,
-			pinctrl_lookup_state(hba->pctrl, "dev-reset-assert"));
+	state = pinctrl_lookup_state(hba->pctrl,
+		ctrl ? "dev-reset-assert" : "dev-reset-deassert");
+	if (IS_ERR(state))
+		ret = PTR_ERR(state);
 	else
-		ret = pinctrl_select_state(hba->pctrl,
-			pinctrl_lookup_state(hba->pctrl, "dev-reset-deassert"));
+		ret = pinctrl_select_state(hba->pctrl, state);
 
 	if (ret < 0)
 		dev_err(hba->dev, "%s: %s failed with err %d\n",
@@ -1478,89 +1479,268 @@ static bool ufshcd_is_unipro_pa_params_tuning_req(struct ufs_hba *hba)
  * Returns 0 if successful
  * Returns < 0 for any other errors
  */
-static int ufshcd_set_clk_freq(struct ufs_hba *hba, bool scale_up)
-{
-	int ret = 0;
+#define UFSHCD_INLINE_CLK_SNAPSHOTS 16
+
+struct ufshcd_clk_snapshot {
 	struct ufs_clk_info *clki;
-	struct list_head *head = &hba->clk_list_head;
+	unsigned long rate;
+};
 
-	if (list_empty(head))
-		goto out;
+static void ufshcd_free_clk_snapshot(
+		struct ufshcd_clk_snapshot *rates,
+		struct ufshcd_clk_snapshot *local)
+{
+	if (rates != local)
+		kfree(rates);
+}
 
-	list_for_each_entry(clki, head, list) {
-		if (!IS_ERR_OR_NULL(clki->clk)) {
-			if (scale_up && clki->max_freq) {
-				if ((clki->curr_freq == clki->max_freq) ||
-				   (!strcmp(clki->name, "core_clk_ice_hw_ctl")))
-					continue;
+static int ufshcd_snapshot_clk_rates(struct ufs_hba *hba,
+				   struct ufshcd_clk_snapshot **snapshot,
+				   unsigned int *nr,
+				   struct ufshcd_clk_snapshot *local,
+				   unsigned int capacity)
+{
+	struct ufs_clk_info *clki;
+	struct ufshcd_clk_snapshot *rates;
+	unsigned int count = 0, i = 0;
+	int ret;
 
-				ret = clk_set_rate(clki->clk, clki->max_freq);
-				if (ret) {
-					dev_err(hba->dev, "%s: %s clk set rate(%dHz) failed, %d\n",
-						__func__, clki->name,
-						clki->max_freq, ret);
-					break;
-				}
-				trace_ufshcd_clk_scaling(dev_name(hba->dev),
-						"scaled up", clki->name,
-						clki->curr_freq,
-						clki->max_freq);
+	*snapshot = NULL;
+	*nr = 0;
 
-				clki->curr_freq = clki->max_freq;
-
-			} else if (!scale_up && clki->min_freq) {
-				if ((clki->curr_freq == clki->min_freq) ||
-				   (!strcmp(clki->name, "core_clk_ice_hw_ctl")))
-					continue;
-
-				ret = clk_set_rate(clki->clk, clki->min_freq);
-				if (ret) {
-					dev_err(hba->dev, "%s: %s clk set rate(%dHz) failed, %d\n",
-						__func__, clki->name,
-						clki->min_freq, ret);
-					break;
-				}
-				trace_ufshcd_clk_scaling(dev_name(hba->dev),
-						"scaled down", clki->name,
-						clki->curr_freq,
-						clki->min_freq);
-				clki->curr_freq = clki->min_freq;
-			}
-		}
-		dev_dbg(hba->dev, "%s: clk: %s, rate: %lu\n", __func__,
-				clki->name, clk_get_rate(clki->clk));
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (IS_ERR_OR_NULL(clki->clk) || !clki->name)
+			continue;
+		if (!strcmp(clki->name, "core_clk_ice_hw_ctl"))
+			continue;
+		if (!clki->min_freq && !clki->max_freq)
+			continue;
+		count++;
 	}
 
-out:
+	if (!count)
+		return 0;
+
+	/*
+	 * Keep common transitions allocation-free. Each caller
+	 * owns its snapshot, including controller recovery.
+	 */
+	if (count <= capacity) {
+		rates = local;
+	} else {
+		rates = kcalloc(count, sizeof(*rates), GFP_NOIO);
+		if (!rates)
+			return -ENOMEM;
+	}
+
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (IS_ERR_OR_NULL(clki->clk) || !clki->name)
+			continue;
+		if (!strcmp(clki->name, "core_clk_ice_hw_ctl"))
+			continue;
+		if (!clki->min_freq && !clki->max_freq)
+			continue;
+
+		if (i >= count) {
+			ret = -EOVERFLOW;
+			goto out_free;
+		}
+
+		rates[i].clki = clki;
+		rates[i].rate = clk_get_rate(clki->clk);
+		if (!rates[i].rate) {
+			ret = -EIO;
+			goto out_free;
+		}
+
+		clki->curr_freq = rates[i].rate;
+		i++;
+	}
+
+	*snapshot = rates;
+	*nr = i;
+	return 0;
+
+out_free:
+	ufshcd_free_clk_snapshot(rates, local);
+	return ret;
+}
+
+static int ufshcd_restore_clk_rates(struct ufs_hba *hba,
+				  struct ufshcd_clk_snapshot *rates,
+				  unsigned int nr)
+{
+	struct ufs_clk_info *clki;
+	unsigned long actual;
+	unsigned int i = nr;
+	int ret, first_err = 0;
+
+	while (i) {
+		i--;
+		clki = rates[i].clki;
+		actual = clk_get_rate(clki->clk);
+		ret = 0;
+
+		if (actual != rates[i].rate)
+			ret = clk_set_rate(clki->clk, rates[i].rate);
+
+		actual = clk_get_rate(clki->clk);
+		clki->curr_freq = actual;
+
+		if (!ret && actual != rates[i].rate)
+			ret = -EIO;
+
+		if (ret) {
+			dev_err(hba->dev,
+				"%s: %s restore to %luHz failed: %d, actual %luHz\n",
+				__func__, clki->name, rates[i].rate,
+				ret, actual);
+			if (!first_err)
+				first_err = ret;
+		}
+	}
+
+	/*
+	 * A later clock restoration may affect an earlier clock
+	 * through a shared parent. Verify the complete clock set.
+	 */
+	for (i = 0; i < nr; i++) {
+		clki = rates[i].clki;
+		actual = clk_get_rate(clki->clk);
+		clki->curr_freq = actual;
+
+		if (actual != rates[i].rate) {
+			dev_err(hba->dev,
+				"%s: %s final rate %luHz, expected %luHz\n",
+				__func__, clki->name, actual,
+				rates[i].rate);
+			if (!first_err)
+				first_err = -EIO;
+		}
+	}
+
+	return first_err;
+}
+
+static int ufshcd_apply_clk_rates(struct ufs_hba *hba, bool scale_up,
+				struct ufshcd_clk_snapshot *rates,
+				unsigned int nr)
+{
+	struct ufs_clk_info *clki;
+	unsigned long target, previous, actual;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < nr; i++) {
+		clki = rates[i].clki;
+		target = scale_up ? clki->max_freq : clki->min_freq;
+		previous = clk_get_rate(clki->clk);
+		clki->curr_freq = previous;
+
+		if (!target || previous == target)
+			continue;
+
+		ret = clk_set_rate(clki->clk, target);
+		actual = clk_get_rate(clki->clk);
+		clki->curr_freq = actual;
+
+		if (ret) {
+			dev_err(hba->dev,
+				"%s: %s clk set rate(%luHz) failed: %d\n",
+				__func__, clki->name, target, ret);
+			return ret;
+		}
+
+		trace_ufshcd_clk_scaling(dev_name(hba->dev),
+				scale_up ? "scaled up" : "scaled down",
+				clki->name, previous, actual);
+	}
+
+	/*
+	 * Refresh every cached rate after all clock changes,
+	 * including clocks affected indirectly by parent changes.
+	 */
+	ret = 0;
+	for (i = 0; i < nr; i++) {
+		clki = rates[i].clki;
+		actual = clk_get_rate(clki->clk);
+		clki->curr_freq = actual;
+
+		if (!actual) {
+			dev_err(hba->dev,
+				"%s: %s returned zero clock rate\n",
+				__func__, clki->name);
+			ret = -EIO;
+		}
+	}
+
+	return ret;
+}
+
+static int ufshcd_set_clk_freq(struct ufs_hba *hba, bool scale_up)
+{
+	struct ufshcd_clk_snapshot local[UFSHCD_INLINE_CLK_SNAPSHOTS];
+	struct ufshcd_clk_snapshot *rates;
+	unsigned int nr;
+	int ret, restore_ret;
+
+	ret = ufshcd_snapshot_clk_rates(hba, &rates, &nr,
+					local, ARRAY_SIZE(local));
+	if (ret)
+		return ret;
+
+	ret = ufshcd_apply_clk_rates(hba, scale_up, rates, nr);
+	if (ret) {
+		restore_ret = ufshcd_restore_clk_rates(hba, rates, nr);
+		if (restore_ret)
+			dev_err(hba->dev,
+				"%s: clock rollback incomplete: %d\n",
+				__func__, restore_ret);
+	}
+
+	ufshcd_free_clk_snapshot(rates, local);
 	return ret;
 }
 
 /**
- * ufshcd_scale_clks - scale up or scale down UFS controller clocks
+ * ufshcd_scale_clks - scale UFS controller clocks
  * @hba: per adapter instance
- * @scale_up: True if scaling up and false if scaling down
+ * @scale_up: true for maximum rates, false for minimum rates
  *
- * Returns 0 if successful
- * Returns < 0 for any other errors
+ * Preserve original clock rates until the transition completes.
  */
 int ufshcd_scale_clks(struct ufs_hba *hba, bool scale_up)
 {
-	int ret = 0;
+	struct ufshcd_clk_snapshot local[UFSHCD_INLINE_CLK_SNAPSHOTS];
+	struct ufshcd_clk_snapshot *rates;
+	unsigned int nr;
+	int ret, restore_ret;
+
+	ret = ufshcd_snapshot_clk_rates(hba, &rates, &nr,
+					local, ARRAY_SIZE(local));
+	if (ret)
+		return ret;
 
 	ret = ufshcd_vops_clk_scale_notify(hba, scale_up, PRE_CHANGE);
 	if (ret)
-		return ret;
+		goto out;
 
-	ret = ufshcd_set_clk_freq(hba, scale_up);
+	ret = ufshcd_apply_clk_rates(hba, scale_up, rates, nr);
 	if (ret)
-		return ret;
+		goto restore;
 
 	ret = ufshcd_vops_clk_scale_notify(hba, scale_up, POST_CHANGE);
-	if (ret) {
-		ufshcd_set_clk_freq(hba, !scale_up);
-		return ret;
-	}
+	if (!ret)
+		goto out;
 
+restore:
+	restore_ret = ufshcd_restore_clk_rates(hba, rates, nr);
+	if (restore_ret)
+		dev_err(hba->dev,
+			"%s: clock rollback incomplete: %d\n",
+			__func__, restore_ret);
+out:
+	ufshcd_free_clk_snapshot(rates, local);
 	return ret;
 }
 
@@ -1587,7 +1767,9 @@ static bool ufshcd_is_devfreq_scaling_required(struct ufs_hba *hba,
 		return false;
 
 	list_for_each_entry(clki, head, list) {
-		if (!IS_ERR_OR_NULL(clki->clk)) {
+		if (!IS_ERR_OR_NULL(clki->clk) && clki->name) {
+			if (!strcmp(clki->name, "core_clk_ice_hw_ctl"))
+				continue;
 			if (scale_up && clki->max_freq) {
 				if (clki->curr_freq == clki->max_freq)
 					continue;
@@ -1613,7 +1795,9 @@ int ufshcd_wait_for_doorbell_clr(struct ufs_hba *hba,
 	bool timeout = false, do_last_check = false;
 	ktime_t start;
 
-	ufshcd_hold_all(hba);
+	ret = ufshcd_hold_all(hba);
+	if (ret)
+		return ret;
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	/*
 	 * Wait for all the outstanding tasks/transfer requests.
@@ -1636,7 +1820,7 @@ int ufshcd_wait_for_doorbell_clr(struct ufs_hba *hba,
 		}
 
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
-		schedule();
+		usleep_range(50, 100);
 		if (ktime_to_us(ktime_sub(ktime_get(), start)) >
 		    wait_timeout_us) {
 			timeout = true;
@@ -1677,7 +1861,8 @@ static int ufshcd_scale_gear(struct ufs_hba *hba, bool scale_up)
 	struct ufs_pa_layer_attr new_pwr_info;
 	u32 scale_down_gear = ufshcd_vops_get_scale_down_gear(hba);
 
-	WARN_ON(!hba->clk_scaling.saved_pwr_info.is_valid);
+	if (WARN_ON(!hba->clk_scaling.saved_pwr_info.is_valid))
+		return -EINVAL;
 
 	if (scale_up) {
 		memcpy(&new_pwr_info, &hba->clk_scaling.saved_pwr_info.info,
@@ -1721,8 +1906,10 @@ static int ufshcd_scale_gear(struct ufs_hba *hba, bool scale_up)
 				sizeof(struct ufs_pa_layer_attr));
 
 			/* scale down gear */
-			new_pwr_info.gear_tx = scale_down_gear;
-			new_pwr_info.gear_rx = scale_down_gear;
+			new_pwr_info.gear_tx =
+				min_t(u32, hba->pwr_info.gear_tx, scale_down_gear);
+			new_pwr_info.gear_rx =
+				min_t(u32, hba->pwr_info.gear_rx, scale_down_gear);
 			if (!(hba->dev_info.quirks & UFS_DEVICE_NO_FASTAUTO)) {
 				new_pwr_info.pwr_tx = FASTAUTO_MODE;
 				new_pwr_info.pwr_rx = FASTAUTO_MODE;
@@ -1782,11 +1969,13 @@ static void ufshcd_clock_scaling_unprepare(struct ufs_hba *hba)
  */
 static int ufshcd_devfreq_scale(struct ufs_hba *hba, bool scale_up)
 {
-	int ret = 0;
+	int ret = 0, rollback_ret;
 
 	/* let's not get into low power until clock scaling is completed */
 	hba->ufs_stats.clk_hold.ctx = CLK_SCALE_WORK;
-	ufshcd_hold_all(hba);
+	ret = ufshcd_hold_all(hba);
+	if (ret)
+		return ret;
 
 	ret = ufshcd_clock_scaling_prepare(hba);
 	if (ret)
@@ -1828,7 +2017,11 @@ static int ufshcd_devfreq_scale(struct ufs_hba *hba, bool scale_up)
 	if (scale_up) {
 		ret = ufshcd_scale_gear(hba, true);
 		if (ret) {
-			ufshcd_scale_clks(hba, false);
+			rollback_ret = ufshcd_scale_clks(hba, false);
+			if (rollback_ret)
+				dev_err(hba->dev,
+					"%s: clock rollback failed: %d (original error: %d)\n",
+					__func__, rollback_ret, ret);
 			goto clk_scaling_unprepare;
 		}
 		ufshcd_custom_cmd_log(hba, "Gear-scaled-up");
@@ -1854,10 +2047,21 @@ static int ufshcd_devfreq_scale(struct ufs_hba *hba, bool scale_up)
 	goto clk_scaling_unprepare;
 
 scale_up_gear:
-	if (ufshcd_uic_hibern8_exit(hba))
+	rollback_ret = ufshcd_uic_hibern8_exit(hba);
+	if (rollback_ret) {
+		dev_err(hba->dev,
+			"%s: rollback Hibern8 exit failed: %d\n",
+			__func__, rollback_ret);
 		goto clk_scaling_unprepare;
-	if (!scale_up)
-		ufshcd_scale_gear(hba, true);
+	}
+
+	if (!scale_up) {
+		rollback_ret = ufshcd_scale_gear(hba, true);
+		if (rollback_ret)
+			dev_err(hba->dev,
+				"%s: gear rollback failed: %d\n",
+				__func__, rollback_ret);
+	}
 clk_scaling_unprepare:
 	ufshcd_clock_scaling_unprepare(hba);
 out:
@@ -1896,10 +2100,12 @@ static void ufshcd_clk_scaling_resume_work(struct work_struct *work)
 	active = hba->clk_scaling.active_reqs;
 	if (is_suspended)
 		hba->clk_scaling.is_suspended = false;
-	if (active) {
-		hba->clk_scaling.window_start_t = jiffies;
+	if (active && !hba->clk_scaling.window_start_t) {
+		ktime_t now = ktime_get();
+
+		hba->clk_scaling.window_start_t = now;
 		hba->clk_scaling.tot_busy_t = 0;
-		hba->clk_scaling.busy_start_t = ktime_get();
+		hba->clk_scaling.busy_start_t = now;
 		hba->clk_scaling.is_busy_started = true;
 	}
 	spin_unlock_irqrestore(hba->host->host_lock, irq_flags);
@@ -1918,8 +2124,8 @@ static void ufshcd_clk_scaling_resume_work(struct work_struct *work)
 	 * and storage benchmark bursts.
 	 *
 	 * Sampling immediately also has the desired simple_ondemand semantics.
-	 * The new busy interval is visible to get_dev_status(), so a sub-jiffy
-	 * first window is treated as fully busy and selects the performance OPP.
+	 * The new busy interval is visible to get_dev_status() without
+	 * waiting for the next periodic governor sample.
 	 * Steady-state downscaling remains controlled by the normal governor poll.
 	 */
 	mutex_lock(&hba->devfreq->lock);
@@ -1993,6 +2199,7 @@ static int ufshcd_devfreq_get_dev_status(struct device *dev,
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_clk_scaling *scaling = &hba->clk_scaling;
 	unsigned long flags;
+	ktime_t now;
 
 	if (!ufshcd_is_clkscaling_supported(hba))
 		return -EINVAL;
@@ -2000,22 +2207,29 @@ static int ufshcd_devfreq_get_dev_status(struct device *dev,
 	memset(stat, 0, sizeof(*stat));
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
+	now = ktime_get();
 	if (!scaling->window_start_t)
 		goto start_window;
 
 	if (scaling->is_busy_started)
-		scaling->tot_busy_t += ktime_to_us(ktime_sub(ktime_get(),
+		scaling->tot_busy_t += ktime_to_us(ktime_sub(now,
 					scaling->busy_start_t));
 
-	stat->total_time = jiffies_to_usecs((long)jiffies -
-				(long)scaling->window_start_t);
-	stat->busy_time = scaling->tot_busy_t;
+	stat->total_time = max_t(s64, 0,
+		ktime_to_us(ktime_sub(now, scaling->window_start_t)));
+	stat->busy_time = min(scaling->tot_busy_t,
+			      stat->total_time);
 start_window:
-	scaling->window_start_t = jiffies;
+	/* Preserve immediate boosting for an active initial sample. */
+	if (!stat->total_time && hba->outstanding_reqs) {
+		stat->total_time = 1;
+		stat->busy_time = 1;
+	}
+	scaling->window_start_t = now;
 	scaling->tot_busy_t = 0;
 
 	if (hba->outstanding_reqs) {
-		scaling->busy_start_t = ktime_get();
+		scaling->busy_start_t = now;
 		scaling->is_busy_started = true;
 	} else {
 		scaling->busy_start_t = 0;
@@ -2038,8 +2252,15 @@ static int ufshcd_devfreq_init(struct ufs_hba *hba)
 		return 0;
 
 	clki = list_first_entry(clk_list, struct ufs_clk_info, list);
-	dev_pm_opp_add(hba->dev, clki->min_freq, 0);
-	dev_pm_opp_add(hba->dev, clki->max_freq, 0);
+	ret = dev_pm_opp_add(hba->dev, clki->min_freq, 0);
+	if (ret)
+		return ret;
+
+	ret = dev_pm_opp_add(hba->dev, clki->max_freq, 0);
+	if (ret) {
+		dev_pm_opp_remove(hba->dev, clki->min_freq);
+		return ret;
+	}
 
 	scaling->profile.polling_ms = 20;
 	scaling->profile.target = ufshcd_devfreq_target;
@@ -2200,8 +2421,20 @@ static void ufshcd_ungate_work(struct work_struct *work)
 	}
 
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
-	ufshcd_hba_vreg_set_hpm(hba);
-	ufshcd_enable_clocks(hba);
+	ret = ufshcd_hba_vreg_set_hpm(hba);
+	if (!ret)
+		ret = ufshcd_enable_clocks(hba);
+	if (ret) {
+		dev_err(hba->dev,
+			"%s: clock enable failed: %d\n",
+			__func__, ret);
+		spin_lock_irqsave(hba->host->host_lock, flags);
+		hba->clk_gating.state = CLKS_OFF;
+		trace_ufshcd_clk_gating(dev_name(hba->dev),
+					hba->clk_gating.state);
+		spin_unlock_irqrestore(hba->host->host_lock, flags);
+		goto unblock_reqs;
+	}
 
 	/* Exit from hibern8 */
 	if (ufshcd_can_hibern8_during_gating(hba)) {
@@ -2309,12 +2542,18 @@ start:
 
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
 		flush_work(&hba->clk_gating.ungate_work);
-		/* Make sure state is CLKS_ON before returning */
 		spin_lock_irqsave(hba->host->host_lock, flags);
+		if (hba->clk_gating.state != CLKS_ON) {
+			rc = -EIO;
+			hba->clk_gating.active_reqs--;
+			break;
+		}
 		goto start;
 	default:
 		dev_err(hba->dev, "%s: clk gating is in invalid state %d\n",
 				__func__, hba->clk_gating.state);
+		rc = -EIO;
+		hba->clk_gating.active_reqs--;
 		break;
 	}
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
@@ -2329,9 +2568,10 @@ static void ufshcd_gate_work(struct work_struct *work)
 	struct ufs_hba *hba = container_of(work, struct ufs_hba,
 						clk_gating.gate_work);
 	unsigned long flags;
+	int ret;
 
-	hba->clk_gating.gate_wk_in_process = true;
 	spin_lock_irqsave(hba->host->host_lock, flags);
+	hba->clk_gating.gate_wk_in_process = true;
 
 	if (hba->clk_gating.state == CLKS_OFF)
 		goto rel_lock;
@@ -2368,10 +2608,11 @@ static void ufshcd_gate_work(struct work_struct *work)
 	/* put the link into hibern8 mode before turning off clocks */
 	if (ufshcd_can_hibern8_during_gating(hba)) {
 		if (ufshcd_uic_hibern8_enter(hba)) {
+			spin_lock_irqsave(hba->host->host_lock, flags);
 			hba->clk_gating.state = CLKS_ON;
 			trace_ufshcd_clk_gating(dev_name(hba->dev),
 						hba->clk_gating.state);
-			goto out;
+			goto rel_lock;
 		}
 		ufshcd_set_link_hibern8(hba);
 	}
@@ -2382,10 +2623,31 @@ static void ufshcd_gate_work(struct work_struct *work)
 	 */
 	if ((ufshcd_is_auto_hibern8_enabled(hba) ||
 	     !ufshcd_is_link_active(hba)) && !hba->no_ref_clk_gating)
-		ufshcd_disable_clocks(hba, true);
+		ret = ufshcd_disable_clocks(hba, true);
 	else
 		/* If link is active, device ref_clk can't be switched off */
-		ufshcd_disable_clocks_keep_link_active(hba, true);
+		ret = ufshcd_disable_clocks_keep_link_active(hba, true);
+
+	if (ret) {
+		dev_err(hba->dev,
+			"%s: clock shutdown failed: %d\n",
+			__func__, ret);
+
+		spin_lock_irqsave(hba->host->host_lock, flags);
+		/*
+		 * PRE_CHANGE failed before generic clock shutdown.
+		 * Preserve a pending ungate request and do not
+		 * collapse the host regulator.
+		 */
+		if (hba->clk_gating.state == REQ_CLKS_OFF)
+			hba->clk_gating.state =
+				ufshcd_is_link_hibern8(hba) ?
+				CLKS_OFF : CLKS_ON;
+
+		trace_ufshcd_clk_gating(dev_name(hba->dev),
+					hba->clk_gating.state);
+		goto rel_lock;
+	}
 
 	/* Put the host controller in low power mode if possible */
 	ufshcd_hba_vreg_set_lpm(hba);
@@ -2406,9 +2668,8 @@ static void ufshcd_gate_work(struct work_struct *work)
 					hba->clk_gating.state);
 	}
 rel_lock:
-	spin_unlock_irqrestore(hba->host->host_lock, flags);
-out:
 	hba->clk_gating.gate_wk_in_process = false;
+	spin_unlock_irqrestore(hba->host->host_lock, flags);
 	return;
 }
 
@@ -2760,13 +3021,19 @@ start:
 		} else {
 			spin_unlock_irqrestore(hba->host->host_lock, flags);
 			flush_work(&hba->hibern8_on_idle.exit_work);
-			/* Make sure state is HIBERN8_EXITED before returning */
 			spin_lock_irqsave(hba->host->host_lock, flags);
+			if (hba->hibern8_on_idle.state != HIBERN8_EXITED) {
+				rc = -EIO;
+				hba->hibern8_on_idle.active_reqs--;
+				break;
+			}
 			goto start;
 		}
 	default:
 		dev_err(hba->dev, "%s: H8 is in invalid state %d\n",
 				__func__, hba->hibern8_on_idle.state);
+		rc = -EIO;
+		hba->hibern8_on_idle.active_reqs--;
 		break;
 	}
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
@@ -2894,7 +3161,16 @@ static void ufshcd_hibern8_exit_work(struct work_struct *work)
 	/* Exit from hibern8 */
 	if (ufshcd_is_link_hibern8(hba)) {
 		hba->ufs_stats.clk_hold.ctx = H8_EXIT_WORK;
-		ufshcd_hold(hba, false);
+		ret = ufshcd_hold(hba, false);
+		if (ret) {
+			dev_err(hba->dev,
+				"%s: clock acquisition failed: %d\n",
+				__func__, ret);
+			spin_lock_irqsave(hba->host->host_lock, flags);
+			hba->hibern8_on_idle.state = HIBERN8_ENTERED;
+			spin_unlock_irqrestore(hba->host->host_lock, flags);
+			goto unblock_reqs;
+		}
 		ret = ufshcd_uic_hibern8_exit(hba);
 		hba->ufs_stats.clk_rel.ctx = H8_EXIT_WORK;
 		ufshcd_release(hba, false);
@@ -3047,13 +3323,24 @@ static void ufshcd_exit_hibern8_on_idle(struct ufs_hba *hba)
 }
 
 #if defined(CONFIG_UFSFEATURE)
-void ufshcd_hold_all(struct ufs_hba *hba)
+int ufshcd_hold_all(struct ufs_hba *hba)
 #else
-static void ufshcd_hold_all(struct ufs_hba *hba)
+static int ufshcd_hold_all(struct ufs_hba *hba)
 #endif
 {
-	ufshcd_hold(hba, false);
-	ufshcd_hibern8_hold(hba, false);
+	int ret;
+
+	ret = ufshcd_hold(hba, false);
+	if (ret)
+		return ret;
+
+	ret = ufshcd_hibern8_hold(hba, false);
+	if (ret) {
+		ufshcd_release(hba, false);
+		return ret;
+	}
+
+	return 0;
 }
 
 #if defined(CONFIG_UFSFEATURE)
@@ -3085,7 +3372,7 @@ static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba)
 			   &hba->clk_scaling.resume_work);
 
 	if (!hba->clk_scaling.window_start_t) {
-		hba->clk_scaling.window_start_t = jiffies;
+		hba->clk_scaling.window_start_t = ktime_get();
 		hba->clk_scaling.tot_busy_t = 0;
 		hba->clk_scaling.is_busy_started = false;
 	}
@@ -3177,6 +3464,10 @@ int ufshcd_copy_query_response(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 						MASK_QUERY_DATA_SEG_LEN;
 		buf_len = be16_to_cpu(
 				hba->dev_cmd.query.request.upiu_req.length);
+		if (resp_len != be16_to_cpu(query_res->upiu_res.length)) {
+			dev_warn(hba->dev, "Descriptor response length mismatch\n");
+			return -EINVAL;
+		}
 		if (likely(buf_len >= resp_len)) {
 			memcpy(hba->dev_cmd.query.descriptor, descp, resp_len);
 		} else {
@@ -3331,7 +3622,9 @@ ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	unsigned long flags;
 
 	hba->ufs_stats.clk_hold.ctx = UIC_CMD_SEND;
-	ufshcd_hold_all(hba);
+	ret = ufshcd_hold_all(hba);
+	if (ret)
+		return ret;
 	mutex_lock(&hba->uic_cmd_mutex);
 	ufshcd_add_delay_before_dme_cmd(hba);
 
@@ -4256,7 +4549,9 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 
 	BUG_ON(!hba);
 
-	ufshcd_hold_all(hba);
+	err = ufshcd_hold_all(hba);
+	if (err)
+		return err;
 	mutex_lock(&hba->dev_cmd.lock);
 	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
 			selector);
@@ -4324,7 +4619,9 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 
 	BUG_ON(!hba);
 
-	ufshcd_hold_all(hba);
+	err = ufshcd_hold_all(hba);
+	if (err)
+		return err;
 	if (!attr_val) {
 		dev_err(hba->dev, "%s: attribute value required for opcode 0x%x\n",
 				__func__, opcode);
@@ -4416,7 +4713,9 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 
 	BUG_ON(!hba);
 
-	ufshcd_hold_all(hba);
+	err = ufshcd_hold_all(hba);
+	if (err)
+		return err;
 	if (!desc_buf) {
 		dev_err(hba->dev, "%s: descriptor buffer required for opcode 0x%x\n",
 				__func__, opcode);
@@ -5344,7 +5643,9 @@ static int ufshcd_uic_change_pwr_mode(struct ufs_hba *hba, u8 mode)
 	uic_cmd.argument1 = UIC_ARG_MIB(PA_PWRMODE);
 	uic_cmd.argument3 = mode;
 	hba->ufs_stats.clk_hold.ctx = PWRCTL_CMD_SEND;
-	ufshcd_hold_all(hba);
+	ret = ufshcd_hold_all(hba);
+	if (ret)
+		return ret;
 	ret = ufshcd_uic_pwr_ctrl(hba, &uic_cmd);
 	hba->ufs_stats.clk_rel.ctx = PWRCTL_CMD_SEND;
 	ufshcd_release_all(hba);
@@ -6107,7 +6408,9 @@ static int ufshcd_verify_dev_init(struct ufs_hba *hba)
 	int err = 0;
 	int retries;
 
-	ufshcd_hold_all(hba);
+	err = ufshcd_hold_all(hba);
+	if (err)
+		return err;
 	mutex_lock(&hba->dev_cmd.lock);
 	for (retries = NOP_OUT_RETRIES; retries > 0; retries--) {
 		err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_NOP,
@@ -6544,6 +6847,11 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 	bool scsi_req = false;
 #endif
 
+	/* Only complete requests still owned by the host. */
+	completed_reqs &= hba->outstanding_reqs;
+	if (!completed_reqs)
+		return;
+
 	for_each_set_bit(index, &completed_reqs, hba->nutrs) {
 		lrbp = &hba->lrb[index];
 		cmd = lrbp->cmd;
@@ -6601,7 +6909,7 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 	}
 
 	/* clear corresponding bits of completed commands */
-	hba->outstanding_reqs ^= completed_reqs;
+	hba->outstanding_reqs &= ~completed_reqs;
 
 	ufshcd_clk_scaling_update_busy(hba);
 
@@ -6704,7 +7012,7 @@ static irqreturn_t ufshcd_transfer_req_compl(struct ufs_hba *hba)
 		ufshcd_reset_intr_aggr(hba);
 
 	tr_doorbell = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
-	completed_reqs = tr_doorbell ^ hba->outstanding_reqs;
+	completed_reqs = hba->outstanding_reqs & ~tr_doorbell;
 
 	if (completed_reqs) {
 		__ufshcd_transfer_req_compl(hba, completed_reqs);
@@ -7305,7 +7613,7 @@ static void ufshcd_err_handler(struct work_struct *work)
 	ufsdbg_set_err_state(hba);
 
 	if (hba->ufshcd_state == UFSHCD_STATE_RESET)
-		goto out;
+		goto unlock;
 
 	/*
 	 * Make sure the clocks are ON before we proceed with err
@@ -7319,8 +7627,17 @@ static void ufshcd_err_handler(struct work_struct *work)
 	    ufshcd_is_auto_hibern8_enabled(hba))) {
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
 		hba->ufs_stats.clk_hold.ctx = ERR_HNDLR_WORK;
-		ufshcd_hold(hba, false);
+		err = ufshcd_hold(hba, false);
 		spin_lock_irqsave(hba->host->host_lock, flags);
+		if (err) {
+			dev_err(hba->dev,
+				"%s: recovery clock acquisition failed: %d\n",
+				__func__, err);
+			hba->ufshcd_state = UFSHCD_STATE_ERROR;
+			hba->force_host_reset = true;
+			ufshcd_clear_eh_in_progress(hba);
+			goto unlock;
+		}
 		clks_enabled = true;
 	}
 
@@ -7330,15 +7647,21 @@ static void ufshcd_err_handler(struct work_struct *work)
 	/* Complete requests that have door-bell cleared by h/w */
 	ufshcd_complete_requests(hba);
 
-	if (hba->dev_info.quirks &
-	    UFS_DEVICE_QUIRK_RECOVERY_FROM_DL_NAC_ERRORS) {
+	if (!hba->force_host_reset &&
+	    (hba->dev_info.quirks &
+	     UFS_DEVICE_QUIRK_RECOVERY_FROM_DL_NAC_ERRORS)) {
 		bool ret;
 
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
 		/* release the lock as ufshcd_quirk_dl_nac_errors() may sleep */
 		ret = ufshcd_quirk_dl_nac_errors(hba);
 		spin_lock_irqsave(hba->host->host_lock, flags);
-		if (!ret)
+		if (!ret && !hba->force_host_reset &&
+		    !hba->saved_ce_err &&
+		    !(hba->saved_err & (INT_FATAL_ERRORS |
+				       UIC_LINK_LOST)) &&
+		    !((hba->saved_err & UIC_ERROR) &&
+		      hba->saved_uic_err))
 			goto skip_err_handling;
 	}
 
@@ -7403,7 +7726,13 @@ lock_skip_pending_xfer_clear:
 	/* Complete the requests that are cleared by s/w */
 	ufshcd_complete_requests(hba);
 
-	if (err_xfer || err_tm)
+	if (err_xfer || err_tm || hba->force_host_reset ||
+	    hba->saved_ce_err ||
+	    (hba->saved_err & (INT_FATAL_ERRORS | UIC_LINK_LOST)) ||
+	    ((hba->saved_err & UIC_ERROR) &&
+	     (hba->saved_uic_err & (UFSHCD_UIC_DL_PA_INIT_ERROR |
+				    UFSHCD_UIC_DL_NAC_RECEIVED_ERROR |
+				    UFSHCD_UIC_DL_TCx_REPLAY_ERROR))))
 		needs_reset = true;
 
 skip_pending_xfer_clear:
@@ -7449,10 +7778,14 @@ skip_pending_xfer_clear:
 		 * Unit Attention properly.
 		 */
 		scsi_report_bus_reset(hba->host, 0);
-		hba->saved_err = 0;
-		hba->saved_uic_err = 0;
-		hba->saved_ce_err = 0;
-		hba->force_host_reset = false;
+		if (!err) {
+			hba->saved_err = 0;
+			hba->saved_uic_err = 0;
+			hba->saved_ce_err = 0;
+			hba->force_host_reset = false;
+		} else {
+			hba->force_host_reset = true;
+		}
 	}
 
 skip_err_handling:
@@ -7469,8 +7802,8 @@ skip_err_handling:
 		__ufshcd_release(hba, false);
 		hba->ufs_stats.clk_rel.ctx = ERR_HNDLR_WORK;
 	}
-out:
 	ufshcd_clear_eh_in_progress(hba);
+unlock:
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 }
 
@@ -7490,7 +7823,15 @@ static void ufshcd_rls_handler(struct work_struct *work)
 
 	hba = container_of(work, struct ufs_hba, rls_work);
 
-	pm_runtime_get_sync(hba->dev);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		dev_err_ratelimited(hba->dev,
+			"%s: runtime resume failed: %d\n",
+			__func__, ret);
+		return;
+	}
+	ret = 0;
 #ifndef OPLUS_BUG_STABILITY
 	/* add for fix dead lock between ufshcd_rls_handler/ufshcd_link_recovery */
 	down_write(&hba->lock);
@@ -7514,18 +7855,24 @@ static void ufshcd_rls_handler(struct work_struct *work)
 		goto out;
 	}
 
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_PWRMODE), &mode);
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_PWRMODE), &mode);
+	if (ret)
+		goto read_failed;
 	if (hba->pwr_info.pwr_rx != ((mode >> PWR_RX_OFFSET) & PWR_INFO_MASK))
 		hba->restore_needed = true;
 
 	if (hba->pwr_info.pwr_tx != (mode & PWR_INFO_MASK))
 		hba->restore_needed = true;
 
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_RXGEAR), &mode);
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_RXGEAR), &mode);
+	if (ret)
+		goto read_failed;
 	if (hba->pwr_info.gear_rx != mode)
 		hba->restore_needed = true;
 
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_TXGEAR), &mode);
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_TXGEAR), &mode);
+	if (ret)
+		goto read_failed;
 	if (hba->pwr_info.gear_tx != mode)
 		hba->restore_needed = true;
 
@@ -7538,6 +7885,13 @@ static void ufshcd_rls_handler(struct work_struct *work)
 	else
 		hba->restore_needed = false;
 
+	goto out;
+
+read_failed:
+	hba->restore_needed = true;
+	dev_err_ratelimited(hba->dev,
+		"%s: Failed reading link power attributes, err = %d\n",
+		__func__, ret);
 out:
 	up_write(&hba->lock);
 	ufshcd_scsi_unblock_requests(hba);
@@ -7717,7 +8071,7 @@ static irqreturn_t ufshcd_tmc_handler(struct ufs_hba *hba)
 	u32 tm_doorbell;
 
 	tm_doorbell = ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL);
-	hba->tm_condition = tm_doorbell ^ hba->outstanding_tasks;
+	hba->tm_condition = hba->outstanding_tasks & ~tm_doorbell;
 	if (hba->tm_condition) {
 		wake_up(&hba->tm_wq);
 		return IRQ_HANDLED;
@@ -7843,7 +8197,12 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
 	 */
 	wait_event(hba->tm_tag_wq, ufshcd_get_tm_free_slot(hba, &free_slot));
 	hba->ufs_stats.clk_hold.ctx = TM_CMD_SEND;
-	ufshcd_hold_all(hba);
+	err = ufshcd_hold_all(hba);
+	if (err) {
+		ufshcd_put_tm_slot(hba, free_slot);
+		wake_up(&hba->tm_tag_wq);
+		return err;
+	}
 
 	spin_lock_irqsave(host->host_lock, flags);
 	task_tag = hba->nutrs + free_slot;
@@ -8068,7 +8427,8 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	if (lrbp->lun == UFS_UPIU_UFS_DEVICE_WLUN)
 		return ufshcd_eh_host_reset_handler(cmd);
 
-	ufshcd_hold_all(hba);
+	if (ufshcd_hold_all(hba))
+		return FAILED;
 	reg = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
 	/* If command is already aborted/completed, return SUCCESS */
 	if (!(test_bit(tag, &hba->outstanding_reqs))) {
@@ -8231,7 +8591,9 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 	/* scale up clocks to max frequency before full reinitialization */
-	ufshcd_set_clk_freq(hba, true);
+	err = ufshcd_set_clk_freq(hba, true);
+	if (err)
+		goto out;
 
 	err = ufshcd_hba_enable(hba);
 	if (err)
@@ -9360,7 +9722,12 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 	 * Don't allow clock gating and hibern8 enter for faster device
 	 * detection.
 	 */
-	ufshcd_hold_all(hba);
+	if (ufshcd_hold_all(hba)) {
+		dev_err(hba->dev,
+			"%s: resource acquisition failed\n",
+			__func__);
+		return;
+	}
 	ufshcd_probe_hba(hba);
 	ufshcd_release_all(hba);
 }
@@ -9847,31 +10214,49 @@ out:
 
 static int ufshcd_setup_vreg(struct ufs_hba *hba, bool on)
 {
-	int ret = 0;
 	struct device *dev = hba->dev;
 	struct ufs_vreg_info *info = &hba->vreg_info;
+	struct ufs_vreg *rails[] = {
+		info->vcc,
+		info->vccq,
+		info->vccq2,
+	};
+	bool was_enabled[ARRAY_SIZE(rails)];
+	int i, ret, restore_ret;
 
-	if (!info)
-		goto out;
+	/*
+	 * Preserve regulator ownership across partial transitions.
+	 * A failed operation must not release an existing enable
+	 * reference belonging to the previous power state.
+	 */
+	for (i = 0; i < ARRAY_SIZE(rails); i++)
+		was_enabled[i] = rails[i] && rails[i]->enabled;
 
-	ret = ufshcd_toggle_vreg(dev, info->vcc, on);
-	if (ret)
-		goto out;
-
-	ret = ufshcd_toggle_vreg(dev, info->vccq, on);
-	if (ret)
-		goto out;
-
-	ret = ufshcd_toggle_vreg(dev, info->vccq2, on);
-	if (ret)
-		goto out;
-
-out:
-	if (ret) {
-		ufshcd_toggle_vreg(dev, info->vccq2, false);
-		ufshcd_toggle_vreg(dev, info->vccq, false);
-		ufshcd_toggle_vreg(dev, info->vcc, false);
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		ret = ufshcd_toggle_vreg(dev, rails[i], on);
+		if (ret)
+			goto rollback;
 	}
+
+	return 0;
+
+rollback:
+	/*
+	 * Restore only rails whose enable ownership changed.
+	 * Preserve the original transition error even if rollback fails.
+	 */
+	for (; i >= 0; i--) {
+		if (!rails[i] || rails[i]->enabled == was_enabled[i])
+			continue;
+
+		restore_ret = ufshcd_toggle_vreg(dev, rails[i],
+					       was_enabled[i]);
+		if (restore_ret)
+			dev_err(dev,
+				"%s: %s rollback failed, err=%d (original=%d)\n",
+				__func__, rails[i]->name, restore_ret, ret);
+	}
+
 	return ret;
 }
 
@@ -9982,6 +10367,10 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 	if (list_empty(head))
 		goto out;
 
+	/* Track only clocks acquired by this invocation. */
+	list_for_each_entry(clki, head, list)
+		clki->setup_acquired = false;
+
 	/* call vendor specific bus vote before enabling the clocks */
 	if (on) {
 		ret = ufshcd_vops_set_bus_vote(hba, on);
@@ -10011,7 +10400,7 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 			     !strcmp(clki->name, "core_clk_unipro")))
 				continue;
 
-			clk_state_changed = on ^ clki->enabled;
+			clk_state_changed |= on ^ clki->enabled;
 			if (on && !clki->enabled) {
 				ret = clk_prepare_enable(clki->clk);
 				if (ret) {
@@ -10019,6 +10408,7 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 						__func__, clki->name, ret);
 					goto out;
 				}
+				clki->setup_acquired = true;
 			} else if (!on && clki->enabled) {
 				clk_disable_unprepare(clki->clk);
 			}
@@ -10036,24 +10426,41 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 	if (on) {
 		ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
 		if (ret)
-			return ret;
+			goto out;
 	}
 
 	/*
 	 * call vendor specific bus vote to remove the vote after
 	 * disabling the clocks.
 	 */
-	if (!on)
+	if (!on) {
 		ret = ufshcd_vops_set_bus_vote(hba, on);
+		if (ret) {
+			dev_warn(hba->dev,
+				 "%s: clocks disabled, bus vote reduction failed: %d\n",
+				 __func__, ret);
+			/*
+			 * Clock shutdown completed. Retaining the
+			 * bus vote is safer than misreporting clock state.
+			 */
+			ret = 0;
+		}
+	}
 
 out:
-	if (ret) {
-		if (on)
-			/* Can't do much if this fails */
-			(void) ufshcd_vops_set_bus_vote(hba, false);
-		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled)
-				clk_disable_unprepare(clki->clk);
+	if (ret && on) {
+		/*
+		 * Roll back only clocks acquired by this transaction.
+		 * Keep the bus vote until its previous ownership can
+		 * be restored without disturbing existing users.
+		 */
+		list_for_each_entry_reverse(clki, head, list) {
+			if (!clki->setup_acquired)
+				continue;
+
+			clk_disable_unprepare(clki->clk);
+			clki->enabled = false;
+			clki->setup_acquired = false;
 		}
 	} else if (!ret && on) {
 		spin_lock_irqsave(hba->host->host_lock, flags);
@@ -10064,6 +10471,9 @@ out:
 		/* restore the secure configuration as clocks are enabled */
 		ufshcd_vops_update_sec_cfg(hba, true);
 	}
+
+	list_for_each_entry(clki, head, list)
+		clki->setup_acquired = false;
 
 	if (clk_state_changed)
 		trace_ufshcd_profile_clk_gating(dev_name(hba->dev),
@@ -10488,20 +10898,21 @@ static void ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba)
 		ufshcd_setup_hba_vreg(hba, false);
 }
 
-static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba)
+static int ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba)
 {
-	int ret;
-	struct ufs_vreg_info *info = &hba->vreg_info;
+	int ret = 0;
 
 	if (ufshcd_is_link_off(hba) ||
 	    (ufshcd_is_link_hibern8(hba)
 	     && ufshcd_is_power_collapse_during_hibern8_allowed(hba))) {
 		ret = ufshcd_setup_hba_vreg(hba, true);
-		if (ret && (info->vdd_hba->enabled == false)) {
-			dev_err(hba->dev, "vdd_hba is not enabled\n");
-			BUG_ON(1);
-		}
+		if (ret)
+			dev_err(hba->dev,
+				"%s: host regulator enable failed: %d\n",
+				__func__, ret);
 	}
+
+	return ret;
 }
 
 /**
@@ -10552,7 +10963,14 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	 */
 	WARN_ON(hba->hibern8_on_idle.is_enabled &&
 		hba->hibern8_on_idle.active_reqs);
-	ufshcd_hold_all(hba);
+	ret = ufshcd_hold_all(hba);
+	if (ret) {
+		ufshcd_crypto_resume(hba, pm_op);
+#if defined(CONFIG_UFSFEATURE)
+		ufsf_resume(&hba->ufsf);
+#endif
+		goto out;
+	}
 	hba->clk_gating.is_suspended = true;
 	hba->hibern8_on_idle.is_suspended = true;
 
@@ -10719,7 +11137,9 @@ static int ufshcd_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	old_link_state = hba->uic_link_state;
 	old_pwr_mode = hba->curr_dev_pwr_mode;
 
-	ufshcd_hba_vreg_set_hpm(hba);
+	ret = ufshcd_hba_vreg_set_hpm(hba);
+	if (ret)
+		goto out;
 
 	ret = ufshcd_vreg_set_hpm(hba);
 	if (ret)
@@ -11061,8 +11481,17 @@ int ufshcd_shutdown(struct ufs_hba *hba)
 	if (ufshcd_is_ufs_dev_poweroff(hba) && ufshcd_is_link_off(hba))
 		goto out;
 
-	pm_runtime_get_sync(hba->dev);
-	ufshcd_hold_all(hba);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		goto out;
+	}
+
+	ret = ufshcd_hold_all(hba);
+	if (ret) {
+		pm_runtime_put_sync(hba->dev);
+		goto out;
+	}
 	ufshcd_mark_shutdown_ongoing(hba);
 	ufshcd_shutdown_clkscaling(hba);
 	/**

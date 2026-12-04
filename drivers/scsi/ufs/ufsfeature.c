@@ -75,7 +75,9 @@ int ufsf_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 
 	BUG_ON(!hba);
 
-	ufshcd_hold_all(hba);
+	err = ufshcd_hold_all(hba);
+	if (err)
+		return err;
 	mutex_lock(&hba->dev_cmd.lock);
 
 	/*ERR_MSG("%s: hba->dev_info.w_manufacturer_id %x\n", __func__, hba->dev_info.w_manufacturer_id);*/
@@ -150,7 +152,8 @@ int ufsf_query_flag_retry(struct ufs_hba *hba, enum query_opcode opcode,
 	int ret;
 	int retries;
 
-	BUG_ON(idx > 7);
+	if (idx > 7)
+		return -EINVAL;
 
 	for (retries = 0; retries < UFSF_QUERY_REQ_RETRIES; retries++) {
 		ret = ufsf_query_flag(hba, opcode, idn, idx, flag_res);
@@ -175,7 +178,7 @@ int ufsf_query_attr_retry(struct ufs_hba *hba, enum query_opcode opcode,
 	int retries;
 	u8 selector = 0x1;
 
-	ERR_MSG("%s: hba->dev_info.w_manufacturer_id %x\n", __func__,
+	dev_dbg(hba->dev, "manufacturer id %x\n",
 		hba->dev_info.w_manufacturer_id);
 	switch (hba->dev_info.w_manufacturer_id) {
 	case UFS_VENDOR_SAMSUNG:
@@ -190,7 +193,7 @@ int ufsf_query_attr_retry(struct ufs_hba *hba, enum query_opcode opcode,
 	default:
 		break;
 	}
-	ERR_MSG("%s:selector %x\n", __func__, selector);
+	dev_dbg(hba->dev, "feature selector %x\n", selector);
 
 	for (retries = 0; retries < UFSF_QUERY_REQ_RETRIES; retries++) {
 		ret = ufshcd_query_attr(hba, opcode, idn, idx, selector,
@@ -213,12 +216,29 @@ static int ufsf_read_desc(struct ufs_hba *hba, u8 desc_id, u8 desc_index,
 			  u8 selector, u8 *desc_buf, u32 size)
 {
 	int err = 0;
+	int capacity = size;
+	int length = size;
 
-	pm_runtime_get_sync(hba->dev);
+	err = pm_runtime_get_sync(hba->dev);
+	if (err < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return err;
+	}
 
 	err = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
 					    desc_id, desc_index, selector,
-					    desc_buf, &size);
+					    desc_buf, &length);
+	if (!err) {
+		if (length < QUERY_DESC_HDR_SIZE || length > capacity ||
+		    desc_buf[QUERY_DESC_LENGTH_OFFSET] < QUERY_DESC_HDR_SIZE ||
+		    desc_buf[QUERY_DESC_LENGTH_OFFSET] > length)
+			err = -EINVAL;
+		else if (desc_buf[QUERY_DESC_DESC_TYPE_OFFSET] != desc_id)
+			err = -EINVAL;
+		else
+			memset(desc_buf + desc_buf[QUERY_DESC_LENGTH_OFFSET], 0,
+			       capacity - desc_buf[QUERY_DESC_LENGTH_OFFSET]);
+	}
 	if (err)
 		ERR_MSG("reading Device Desc failed. err = %d", err);
 
@@ -229,7 +249,7 @@ static int ufsf_read_desc(struct ufs_hba *hba, u8 desc_id, u8 desc_index,
 
 static int ufsf_read_dev_desc(struct ufsf_feature *ufsf, u8 selector)
 {
-	u8 desc_buf[UFSF_QUERY_DESC_DEVICE_MAX_SIZE];
+	u8 desc_buf[UFSF_QUERY_DESC_DEVICE_MAX_SIZE] = { 0 };
 	int ret;
 
 	ret = ufsf_read_desc(ufsf->hba, QUERY_DESC_IDN_DEVICE, 0, selector,
@@ -263,7 +283,7 @@ static int ufsf_read_dev_desc(struct ufsf_feature *ufsf, u8 selector)
 
 static int ufsf_read_geo_desc(struct ufsf_feature *ufsf, u8 selector)
 {
-	u8 geo_buf[UFSF_QUERY_DESC_GEOMETRY_MAX_SIZE];
+	u8 geo_buf[UFSF_QUERY_DESC_GEOMETRY_MAX_SIZE] = { 0 };
 	int ret;
 
 	ret = ufsf_read_desc(ufsf->hba, QUERY_DESC_IDN_GEOMETRY, 0, selector,
@@ -285,7 +305,7 @@ static int ufsf_read_geo_desc(struct ufsf_feature *ufsf, u8 selector)
 
 static void ufsf_read_unit_desc(struct ufsf_feature *ufsf, int lun, u8 selector)
 {
-	u8 unit_buf[UFSF_QUERY_DESC_UNIT_MAX_SIZE];
+	u8 unit_buf[UFSF_QUERY_DESC_UNIT_MAX_SIZE] = { 0 };
 	int lu_enable, ret = 0;
 
 	ret = ufsf_read_desc(ufsf->hba, QUERY_DESC_IDN_UNIT, lun, selector,
@@ -326,7 +346,7 @@ void ufsf_device_check(struct ufs_hba *hba)
 	INIT_INFO("UFS FEATURE SELECTOR Dev %d - D/D %d", status,
 		  UFSFEATURE_SELECTOR);*/
 
-	ERR_MSG("%s: hba->dev_info.w_manufacturer_id %x\n", __func__,
+	dev_dbg(hba->dev, "manufacturer id %x\n",
 		hba->dev_info.w_manufacturer_id);
 	switch (hba->dev_info.w_manufacturer_id) {
 	case UFS_VENDOR_SAMSUNG:
@@ -341,7 +361,7 @@ void ufsf_device_check(struct ufs_hba *hba)
 	default:
 		break;
 	}
-	ERR_MSG("%s:selector %x\n", __func__, selector);
+	dev_dbg(hba->dev, "feature selector %x\n", selector);
 
 	ret = ufsf_read_dev_desc(ufsf, selector);
 	if (ret)
@@ -407,6 +427,9 @@ static int ufsf_execute_read10_debug(struct ufsf_feature *ufsf, int lun,
 	struct scsi_device *sdev;
 	int ret = 0;
 
+	if (!ufsf_is_valid_lun(lun))
+		return -EINVAL;
+
 	sdev = ufsf->sdev_ufs_lu[lun];
 	if (!sdev) {
 		ERR_MSG("cannot find scsi_device");
@@ -426,15 +449,20 @@ static int ufsf_execute_read10_debug(struct ufsf_feature *ufsf, int lun,
 
 	scsi_device_put(sdev);
 
-	return ret;
+	return ret > 0 ? -EIO : ret;
 }
 
 int ufsf_issue_read10_debug(struct ufsf_feature *ufsf, int lun,
 			    unsigned char *buf, int buf_len)
 {
 	unsigned char cdb[10] = { 0 };
-	int cmd_len = buf_len >> OS_PAGE_SHIFT;
+	int cmd_len;
 	int ret = 0;
+
+	if (!buf || buf_len != IOCTL_DEV_CTX_MAX_SIZE)
+		return -EINVAL;
+
+	cmd_len = buf_len >> OS_PAGE_SHIFT;
 
 	ufsf_set_read10_debug_cmd(cdb, READ10_DEBUG_LBA, cmd_len);
 
@@ -465,6 +493,10 @@ int ufsf_query_ioctl(struct ufsf_feature *ufsf, int lun, void __user *buffer,
 			  IOCTL_DEV_CTX_MAX_SIZE :
 			  QUERY_DESC_MAX_SIZE;
 
+	if (!ioctl_data->buf_size ||
+	    ioctl_data->buf_size > buf_len)
+		return -EINVAL;
+
 	kernel_buf = kzalloc(buf_len, GFP_KERNEL);
 	if (!kernel_buf) {
 		err = -ENOMEM;
@@ -477,10 +509,12 @@ int ufsf_query_ioctl(struct ufsf_feature *ufsf, int lun, void __user *buffer,
 			kernel_buf,
 			buffer + sizeof(struct ufs_ioctl_query_data),
 			ioctl_data->buf_size);
+		if (err) {
+			err = -EFAULT;
+			goto out_release_mem;
+		}
 		INFO_MSG("buf size %d", ioctl_data->buf_size);
 		ufsf_print_query_buf(kernel_buf, ioctl_data->buf_size);
-		if (err)
-			goto out_release_mem;
 		break;
 
 	case UPIU_QUERY_OPCODE_READ_DESC:
@@ -536,13 +570,15 @@ copy_buffer:
 	if (opcode == UPIU_QUERY_OPCODE_READ_DESC) {
 		err = copy_to_user(buffer, ioctl_data,
 				   sizeof(struct ufs_ioctl_query_data));
-		if (err)
-			ERR_MSG("Failed copying back to user.");
+		if (err) {
+			err = -EFAULT;
+			goto out_release_mem;
+		}
 
 		err = copy_to_user(buffer + sizeof(struct ufs_ioctl_query_data),
 				   kernel_buf, ioctl_data->buf_size);
 		if (err)
-			ERR_MSG("Fail: copy rsp_buffer to user space.");
+			err = -EFAULT;
 	}
 out_release_mem:
 	kfree(kernel_buf);
@@ -570,7 +606,7 @@ inline int ufsf_get_scsi_device(struct ufs_hba *hba, struct scsi_device *sdev)
 
 inline bool ufsf_is_valid_lun(int lun)
 {
-	return lun < UFS_UPIU_MAX_GENERAL_LUN;
+	return lun >= 0 && lun < UFS_UPIU_MAX_GENERAL_LUN;
 }
 
 inline void ufsf_slave_configure(struct ufsf_feature *ufsf,
@@ -725,7 +761,7 @@ inline void ufsf_set_init_state(struct ufsf_feature *ufsf)
 	INIT_WORK(&ufsf->hpb_init_work, ufshpb_init_handler);
 	init_waitqueue_head(&ufsf->hpb_wait);
 #endif
-#if defined(CONFIG_UFSW)
+#if defined(CONFIG_UFSTW)
 	ufstw_set_state(ufsf, TW_NEED_INIT);
 #endif
 #if defined(CONFIG_UFSHID)

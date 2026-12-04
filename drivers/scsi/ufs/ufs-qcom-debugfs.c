@@ -73,13 +73,22 @@ static int ufs_qcom_dbg_testbus_en_set(void *data, u64 attr_id)
 	if (!host)
 		return -EINVAL;
 
+	ret = pm_runtime_get_sync(host->hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(host->hba->dev);
+		return ret;
+	}
+
+	ret = ufshcd_hold(host->hba, false);
+	if (ret) {
+		pm_runtime_put_sync(host->hba->dev);
+		return ret;
+	}
 	if (!!attr_id)
 		host->dbg_print_en |= UFS_QCOM_DBG_PRINT_TEST_BUS_EN;
 	else
 		host->dbg_print_en &= ~UFS_QCOM_DBG_PRINT_TEST_BUS_EN;
 
-	pm_runtime_get_sync(host->hba->dev);
-	ufshcd_hold(host->hba, false);
 	ret = ufs_qcom_testbus_config(host);
 	ufshcd_release(host->hba, false);
 	pm_runtime_put_sync(host->hba->dev);
@@ -154,17 +163,27 @@ static ssize_t ufs_qcom_dbg_testbus_cfg_write(struct file *file,
 		goto out;
 	}
 
-	spin_lock_irqsave(hba->host->host_lock, flags);
-	host->testbus.select_major = (u8)major;
-	host->testbus.select_minor = (u8)minor;
-	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 	/*
 	 * Sanity check of the {major, minor} tuple is done in the
 	 * config function
 	 */
-	pm_runtime_get_sync(host->hba->dev);
-	ufshcd_hold(host->hba, false);
+	ret = pm_runtime_get_sync(host->hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(host->hba->dev);
+		return ret;
+	}
+
+	ret = ufshcd_hold(host->hba, false);
+	if (ret) {
+		pm_runtime_put_sync(host->hba->dev);
+		return ret;
+	}
+	spin_lock_irqsave(hba->host->host_lock, flags);
+	host->testbus.select_major = (u8)major;
+	host->testbus.select_minor = (u8)minor;
+	spin_unlock_irqrestore(hba->host->host_lock, flags);
+
 	ret = ufs_qcom_testbus_config(host);
 	ufshcd_release(host->hba, false);
 	pm_runtime_put_sync(host->hba->dev);
@@ -194,12 +213,22 @@ static const struct file_operations ufs_qcom_dbg_testbus_cfg_desc = {
 static int ufs_qcom_dbg_testbus_bus_read(void *data, u64 *attr_val)
 {
 	struct ufs_qcom_host *host = data;
+	int ret;
 
 	if (!host)
 		return -EINVAL;
 
-	pm_runtime_get_sync(host->hba->dev);
-	ufshcd_hold(host->hba, false);
+	ret = pm_runtime_get_sync(host->hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(host->hba->dev);
+		return ret;
+	}
+
+	ret = ufshcd_hold(host->hba, false);
+	if (ret) {
+		pm_runtime_put_sync(host->hba->dev);
+		return ret;
+	}
 	*attr_val = (u64)ufshcd_readl(host->hba, UFS_TEST_BUS);
 	ufshcd_release(host->hba, false);
 	pm_runtime_put_sync(host->hba->dev);
@@ -216,9 +245,19 @@ static int ufs_qcom_dbg_dbg_regs_show(struct seq_file *file, void *data)
 	struct ufs_qcom_host *host = (struct ufs_qcom_host *)file->private;
 	bool dbg_print_reg = !!(host->dbg_print_en &
 				UFS_QCOM_DBG_PRINT_REGS_EN);
+	int ret;
 
-	pm_runtime_get_sync(host->hba->dev);
-	ufshcd_hold(host->hba, false);
+	ret = pm_runtime_get_sync(host->hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(host->hba->dev);
+		return ret;
+	}
+
+	ret = ufshcd_hold(host->hba, false);
+	if (ret) {
+		pm_runtime_put_sync(host->hba->dev);
+		return ret;
+	}
 
 	/* Temporarily override the debug print enable */
 	host->dbg_print_en |= UFS_QCOM_DBG_PRINT_REGS_EN;

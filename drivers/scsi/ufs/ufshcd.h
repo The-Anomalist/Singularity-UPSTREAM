@@ -292,6 +292,7 @@ struct ufs_clk_info {
 	u32 min_freq;
 	u32 curr_freq;
 	bool enabled;
+	bool setup_acquired;
 };
 
 enum ufs_notify_change_status {
@@ -535,7 +536,7 @@ struct ufs_hibern8_on_idle {
  * devfreq ->target() function is called then schedule "suspend_work" to
  * suspend devfreq.
  * @tot_busy_t: Total busy time in current polling window
- * @window_start_t: Start time (in jiffies) of the current polling window
+ * @window_start_t: Monotonic start time of the current polling window
  * @busy_start_t: Start time of current busy period
  * @enable_attr: sysfs attribute to enable/disable clock scaling
  * @saved_pwr_info: UFS power mode may also be changed during scaling and this
@@ -552,7 +553,7 @@ struct ufs_hibern8_on_idle {
 struct ufs_clk_scaling {
 	int active_reqs;
 	unsigned long tot_busy_t;
-	unsigned long window_start_t;
+	ktime_t window_start_t;
 	ktime_t busy_start_t;
 	struct device_attribute enable_attr;
 	struct ufs_saved_pwr_info saved_pwr_info;
@@ -1420,7 +1421,7 @@ void ufshcd_scsi_unblock_requests(struct ufs_hba *hba);
 int ufshcd_exec_dev_cmd(struct ufs_hba *hba, enum dev_cmd_type cmd_type,
 			int timeout);
 int ufshcd_hibern8_hold(struct ufs_hba *hba, bool async);
-void ufshcd_hold_all(struct ufs_hba *hba);
+int ufshcd_hold_all(struct ufs_hba *hba);
 void ufshcd_release_all(struct ufs_hba *hba);
 int ufshcd_comp_scsi_upiu(struct ufs_hba *hba, struct ufshcd_lrb *lrbp);
 int ufshcd_map_sg(struct ufs_hba *hba, struct ufshcd_lrb *lrbp);

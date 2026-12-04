@@ -119,39 +119,53 @@ static ssize_t spm_target_link_state_show(struct device *dev,
 				ufs_pm_lvl_states[hba->spm_lvl].link_state));
 }
 
-static void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit)
+static int ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit)
 {
 	unsigned long flags;
+	int ret = 0;
 
 	if (!ufshcd_is_auto_hibern8_supported(hba))
-		return;
+		return -EOPNOTSUPP;
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	if (hba->ahit == ahit)
 		goto out_unlock;
 	if (!pm_runtime_suspended(hba->dev)) {
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
-		pm_runtime_get_sync(hba->dev);
-		ufshcd_hold(hba, false);
+		ret = pm_runtime_get_sync(hba->dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(hba->dev);
+			return ret;
+		}
+		ret = ufshcd_hold(hba, false);
+		if (ret) {
+			pm_runtime_put_sync(hba->dev);
+			return ret;
+		}
 		down_write(&hba->lock);
 		ufshcd_scsi_block_requests(hba);
 		/* wait for all the outstanding requests to finish */
-		ufshcd_wait_for_doorbell_clr(hba, U64_MAX);
+		ret = ufshcd_wait_for_doorbell_clr(hba,
+						USEC_PER_SEC);
+		if (ret)
+			goto out_release;
 		spin_lock_irqsave(hba->host->host_lock, flags);
 		hba->ahit = ahit;
 		ufshcd_writel(hba, hba->ahit, REG_AUTO_HIBERNATE_IDLE_TIMER);
 		/* Make sure the timer gets applied before further operations */
 		mb();
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
+out_release:
 		up_write(&hba->lock);
 		ufshcd_scsi_unblock_requests(hba);
 		ufshcd_release(hba, false);
 		pm_runtime_put(hba->dev);
-		return;
+		return ret;
 	}
 	hba->ahit = ahit;
 out_unlock:
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+	return ret;
 }
 
 /* Convert Auto-Hibernate Idle Timer register value to microseconds */
@@ -195,6 +209,7 @@ static ssize_t auto_hibern8_store(struct device *dev,
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	unsigned int timer;
+	int ret;
 
 	if (!ufshcd_is_auto_hibern8_supported(hba))
 		return -EOPNOTSUPP;
@@ -205,7 +220,10 @@ static ssize_t auto_hibern8_store(struct device *dev,
 	if (timer > UFSHCI_AHIBERN8_MAX)
 		return -EINVAL;
 
-	ufshcd_auto_hibern8_update(hba, ufshcd_us_to_ahit(timer));
+	ret = ufshcd_auto_hibern8_update(hba,
+					ufshcd_us_to_ahit(timer));
+	if (ret)
+		return ret;
 
 	return count;
 }

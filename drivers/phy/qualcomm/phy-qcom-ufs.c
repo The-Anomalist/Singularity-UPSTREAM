@@ -348,12 +348,16 @@ static int ufs_qcom_phy_cfg_vreg(struct device *dev,
 			  struct ufs_qcom_phy_vreg *vreg, bool on)
 {
 	int ret = 0;
-	struct regulator *reg = vreg->reg;
-	const char *name = vreg->name;
+	struct regulator *reg;
+	const char *name;
 	int min_uV;
 	int uA_load;
 
-	WARN_ON(!vreg);
+	if (WARN_ON(!vreg))
+		return -EINVAL;
+
+	reg = vreg->reg;
+	name = vreg->name;
 
 	if (regulator_count_voltages(reg) > 0) {
 		min_uV = on ? vreg->min_uV : 0;
@@ -386,8 +390,17 @@ static int ufs_qcom_phy_enable_vreg(struct device *dev,
 {
 	int ret = 0;
 
-	if (!vreg || vreg->enabled)
+	if (!vreg)
 		goto out;
+
+	if (vreg->enabled) {
+		if (vreg->is_always_on) {
+			ret = regulator_set_load(vreg->reg, vreg->max_uA);
+			if (ret >= 0)
+				ret = 0;
+		}
+		goto out;
+	}
 
 	ret = ufs_qcom_phy_cfg_vreg(dev, vreg, true);
 	if (ret) {
@@ -782,7 +795,7 @@ int ufs_qcom_phy_power_on(struct phy *generic_phy)
 	if (err) {
 		dev_err(dev, "%s enable vdda_phy failed, err=%d\n",
 			__func__, err);
-		goto out;
+		goto out_disable_rpmh;
 	}
 
 	phy_common->phy_spec_ops->power_control(phy_common, true);
@@ -830,7 +843,11 @@ out_disable_iface_clk:
 out_disable_pll:
 	ufs_qcom_phy_disable_vreg(dev, &phy_common->vdda_pll);
 out_disable_phy:
+	phy_common->phy_spec_ops->power_control(phy_common, false);
 	ufs_qcom_phy_disable_vreg(dev, &phy_common->vdda_phy);
+out_disable_rpmh:
+	if (ufs_qcom_phy_setup_rpmh_rsc(dev, &phy_common->rpmh_rsc, 0))
+		dev_warn(dev, "Failed to release PHY RPMh resource\n");
 out:
 	return err;
 }

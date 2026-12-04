@@ -131,10 +131,15 @@ static int ufshcd_crypto_qti_keyslot_evict(struct keyslot_manager *ksm,
 	    !ufshcd_keyslot_valid(hba, slot))
 		return -EINVAL;
 
-	pm_runtime_get_sync(hba->dev);
+	err = pm_runtime_get_sync(hba->dev);
+	if (err < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return err;
+	}
 	err = ufshcd_hold(hba, false);
 	if (err) {
 		pr_err("%s: failed to enable clocks, err %d\n", __func__, err);
+		pm_runtime_put_sync(hba->dev);
 		return err;
 	}
 

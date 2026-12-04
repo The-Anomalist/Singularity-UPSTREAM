@@ -165,14 +165,19 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 			goto disable_tx_l0;
 
 		/* The tx lane1 clk could be muxed, hence keep this optional */
-		if (host->tx_l1_sync_clk)
-			ufs_qcom_host_clk_enable(dev, "tx_lane1_sync_clk",
+		if (host->tx_l1_sync_clk) {
+			err = ufs_qcom_host_clk_enable(dev, "tx_lane1_sync_clk",
 						 host->tx_l1_sync_clk);
+			if (err)
+				goto disable_rx_l1;
+		}
 	}
 
 	host->is_lane_clks_enabled = true;
 	goto out;
 
+disable_rx_l1:
+	clk_disable_unprepare(host->rx_l1_sync_clk);
 disable_tx_l0:
 	clk_disable_unprepare(host->tx_l0_sync_clk);
 disable_rx_l0:
@@ -406,7 +411,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 	switch (status) {
 	case PRE_CHANGE:
 		ufs_qcom_force_mem_config(hba);
-		ufs_qcom_power_up_sequence(hba);
+		err = ufs_qcom_power_up_sequence(hba);
+		if (err)
+			break;
 		/*
 		 * The PHY PLL output is the source of tx/rx lane symbol
 		 * clocks, hence, enable the lane clocks only after PHY
@@ -481,6 +488,8 @@ static int __ufs_qcom_cfg_timers(struct ufs_hba *hba, u32 gear,
 	}
 
 	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (!clki->name || IS_ERR_OR_NULL(clki->clk))
+			continue;
 		if (!strcmp(clki->name, "core_clk")) {
 			if (is_pre_scale_up)
 				core_clk_rate = clki->max_freq;
@@ -825,11 +834,8 @@ static int ufs_qcom_disable_vreg(struct device *dev, struct ufs_vreg *vreg)
 	if (ret)
 		goto out;
 
-	ret = ufs_qcom_config_vreg(dev, vreg, false);
-	if (ret)
-		goto out;
-
 	vreg->enabled = false;
+	ret = ufs_qcom_config_vreg(dev, vreg, false);
 out:
 	return ret;
 }
@@ -848,7 +854,20 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	if (!ufs_qcom_is_link_active(hba)) {
 		ufs_qcom_disable_lane_clks(host);
 		if (host->is_phy_pwr_on) {
-			phy_power_off(phy);
+			ret = phy_power_off(phy);
+			if (ret) {
+				int restore_ret;
+
+				dev_err(hba->dev,
+					"%s: PHY power off failed: %d\n",
+					__func__, ret);
+				restore_ret = ufs_qcom_enable_lane_clks(host);
+				if (restore_ret)
+					dev_err(hba->dev,
+						"%s: lane clock restore failed: %d\n",
+						__func__, restore_ret);
+				goto out;
+			}
 			host->is_phy_pwr_on = false;
 		}
 		if (host->vddp_ref_clk && ufs_qcom_is_link_off(hba))
@@ -930,14 +949,16 @@ static int ufs_qcom_full_reset(struct ufs_hba *hba)
 	}
 
 	reenable_intr = hba->is_irq_enabled;
-	disable_irq(hba->irq);
-	hba->is_irq_enabled = false;
+	if (reenable_intr) {
+		disable_irq(hba->irq);
+		hba->is_irq_enabled = false;
+	}
 
 	ret = reset_control_assert(hba->core_reset);
 	if (ret) {
 		dev_err(hba->dev, "%s: core_reset assert failed, err = %d\n",
 				__func__, ret);
-		goto out;
+		goto restore_irq;
 	}
 
 	/*
@@ -952,6 +973,7 @@ static int ufs_qcom_full_reset(struct ufs_hba *hba)
 		dev_err(hba->dev, "%s: core_reset deassert failed, err = %d\n",
 				__func__, ret);
 
+restore_irq:
 	if (reenable_intr) {
 		enable_irq(hba->irq);
 		hba->is_irq_enabled = true;
@@ -1146,6 +1168,12 @@ static int ufs_qcom_cache_icc_bw(struct ufs_qcom_host *host,
 	if (!host->use_icc || !host->num_icc_paths)
 		return 0;
 
+	if (host->num_icc_paths < 0 ||
+	    host->num_icc_paths > UFS_QCOM_MAX_ICC_PATHS ||
+	    bus_pdata->num_usecases <= 0 ||
+	    bus_pdata->num_usecases > INT_MAX / 4 / host->num_icc_paths)
+		return -EINVAL;
+
 	entries = bus_pdata->num_usecases * host->num_icc_paths;
 	host->icc_avg_bw = devm_kcalloc(dev, entries, sizeof(*host->icc_avg_bw),
 					GFP_KERNEL);
@@ -1179,7 +1207,8 @@ static int __ufs_qcom_set_bus_vote(struct ufs_qcom_host *host, int vote)
 	if (host->use_icc && vote >= host->num_icc_votes)
 		return -EINVAL;
 
-	if (vote != host->bus_vote.curr_vote) {
+	if (vote != host->bus_vote.curr_vote ||
+	    (host->use_icc && !host->is_icc_bw_valid)) {
 		if (host->use_icc) {
 			int i;
 
@@ -1207,6 +1236,7 @@ static int __ufs_qcom_set_bus_vote(struct ufs_qcom_host *host, int vote)
 			if (!err)
 				goto update_vote;
 
+			host->is_icc_bw_valid = false;
 			dev_warn(host->hba->dev,
 				 "ICC vote failed (%d), using msm_bus fallback\n",
 				 err);
@@ -1268,7 +1298,7 @@ static int ufs_qcom_set_bus_vote(struct ufs_hba *hba, bool on)
 	if (on) {
 		vote = host->bus_vote.saved_vote;
 		if (vote == host->bus_vote.min_bw_vote)
-			ufs_qcom_update_bus_bw_vote(host);
+			return ufs_qcom_update_bus_bw_vote(host);
 	} else {
 		vote = host->bus_vote.min_bw_vote;
 	}
@@ -1371,10 +1401,17 @@ static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
 		goto out;
 	}
 
+	if (bus_pdata->num_usecases <= 0) {
+		err = -EINVAL;
+		goto out;
+	}
+
 	err = of_property_count_strings(np, "qcom,bus-vector-names");
 	if (err < 0 || err != bus_pdata->num_usecases) {
 		dev_err(dev, "%s: qcom,bus-vector-names not specified correctly %d\n",
 				__func__, err);
+		if (err >= 0)
+			err = -EINVAL;
 		goto out;
 	}
 
@@ -1399,6 +1436,13 @@ static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
 	/* cache the vote index for minimum and maximum bandwidth */
 	host->bus_vote.min_bw_vote = ufs_qcom_get_bus_vote(host, "MIN");
 	host->bus_vote.max_bw_vote = ufs_qcom_get_bus_vote(host, "MAX");
+	if (host->bus_vote.min_bw_vote < 0 ||
+	    host->bus_vote.max_bw_vote < 0 ||
+	    host->bus_vote.min_bw_vote >= bus_pdata->num_usecases ||
+	    host->bus_vote.max_bw_vote >= bus_pdata->num_usecases) {
+		err = -EINVAL;
+		goto unregister_bus;
+	}
 
 	host->bus_vote.max_bus_bw.show = show_ufs_to_mem_max_bus_bw;
 	host->bus_vote.max_bus_bw.store = store_ufs_to_mem_max_bus_bw;
@@ -1406,9 +1450,25 @@ static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
 	host->bus_vote.max_bus_bw.attr.name = "max_bus_bw";
 	host->bus_vote.max_bus_bw.attr.mode = 0644;
 	err = device_create_file(dev, &host->bus_vote.max_bus_bw);
+	if (!err)
+		goto out;
+
+unregister_bus:
+	msm_bus_scale_unregister_client(host->bus_vote.client_handle);
+	host->bus_vote.client_handle = 0;
 out:
 	return err;
 }
+static void ufs_qcom_bus_unregister(struct ufs_qcom_host *host)
+{
+	device_remove_file(host->hba->dev, &host->bus_vote.max_bus_bw);
+
+	if (host->bus_vote.client_handle) {
+		msm_bus_scale_unregister_client(host->bus_vote.client_handle);
+		host->bus_vote.client_handle = 0;
+	}
+}
+
 #else /* CONFIG_QCOM_BUS_SCALING */
 static int ufs_qcom_update_bus_bw_vote(struct ufs_qcom_host *host)
 {
@@ -1424,7 +1484,7 @@ static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
 {
 	return 0;
 }
-static inline void msm_bus_scale_unregister_client(uint32_t cl)
+static inline void ufs_qcom_bus_unregister(struct ufs_qcom_host *host)
 {
 }
 #endif /* CONFIG_QCOM_BUS_SCALING */
@@ -1487,7 +1547,9 @@ static int ufs_qcom_pwr_change_notify(struct ufs_hba *hba,
 	int res = 0;
 
 	hba->ufs_stats.clk_hold.ctx = PWR_CHG_NOTIFY;
-	ufshcd_hold(hba, false);
+	ret = ufshcd_hold(hba, false);
+	if (ret)
+		return ret;
 
 	if (!dev_req_params) {
 		pr_err("%s: incoming dev_req_params is NULL\n", __func__);
@@ -1725,6 +1787,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	if (on && (status == POST_CHANGE)) {
 		if (!host->is_phy_pwr_on) {
 			err = phy_power_on(host->generic_phy);
+			if (err)
+				goto out;
 			host->is_phy_pwr_on = true;
 		}
 		/* enable the device ref clock for HS mode*/
@@ -1741,12 +1805,21 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 		 */
 		if ((ufshcd_is_auto_hibern8_enabled(hba) ||
 		    !ufs_qcom_is_link_active(hba))) {
-			/* disable device ref_clk */
+			bool ref_clk_was_enabled = host->is_dev_ref_clk_enabled;
+
 			ufs_qcom_dev_ref_clk_ctrl(host, false);
 
-			/* powering off PHY during aggressive clk gating */
+			/* Power off PHY during aggressive clock gating. */
 			if (host->is_phy_pwr_on) {
-				phy_power_off(host->generic_phy);
+				err = phy_power_off(host->generic_phy);
+				if (err) {
+					dev_err(hba->dev,
+						"%s: PHY power off failed: %d\n",
+						__func__, err);
+					if (ref_clk_was_enabled)
+						ufs_qcom_dev_ref_clk_ctrl(host, true);
+					goto out;
+				}
 				host->is_phy_pwr_on = false;
 			}
 		}
@@ -1771,7 +1844,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 		 * already taken care in ufshcd_setup_clocks().
 		 */
 		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) &&
+			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled &&
 				!strcmp(clki->name, "core_clk_ice_hw_ctl")) {
 				clk_disable_unprepare(clki->clk);
 				clki->enabled = on;
@@ -1788,7 +1861,7 @@ static int ufs_qcom_cpu_to_group(struct ufs_qcom_host *host, int cpu)
 {
 	int i;
 
-	if (cpu >= 0 && cpu < num_possible_cpus())
+	if (cpu >= 0 && cpu < nr_cpu_ids && cpu_possible(cpu))
 		for (i = 0; i < host->pm_qos.num_groups; i++)
 			if (cpumask_test_cpu(cpu, &host->pm_qos.groups[i].mask))
 				return i;
@@ -1805,15 +1878,14 @@ static void ufs_qcom_pm_qos_req_start(struct ufs_hba *hba, struct request *req)
 	if (!hba || !req)
 		return;
 
+	spin_lock_irqsave(hba->host->host_lock, flags);
+
 	host = ufshcd_get_variant(hba);
-	if (!host->pm_qos.groups)
-		return;
+	if (!host || !host->pm_qos.is_enabled ||
+	    !host->pm_qos.groups)
+		goto out;
 
 	group = &host->pm_qos.groups[ufs_qcom_cpu_to_group(host, req->cpu)];
-
-	spin_lock_irqsave(hba->host->host_lock, flags);
-	if (!host->pm_qos.is_enabled)
-		goto out;
 
 	group->active_reqs++;
 	if (group->state != PM_QOS_REQ_VOTE &&
@@ -1835,9 +1907,11 @@ static void __ufs_qcom_pm_qos_req_end(struct ufs_qcom_host *host, int req_cpu)
 
 	group = &host->pm_qos.groups[ufs_qcom_cpu_to_group(host, req_cpu)];
 
-	if (group->active_reqs <= 0)
-		pr_err_ratelimited("ufshcd-qcom: active req coount is negative: %d\n",
+	if (group->active_reqs <= 0) {
+		pr_err_ratelimited("ufshcd-qcom: unbalanced PM QoS request: %d\n",
 					group->active_reqs);
+		return;
+	}
 	if (--group->active_reqs)
 		return;
 	group->state = PM_QOS_REQ_UNVOTE;
@@ -1965,7 +2039,10 @@ static ssize_t ufs_qcom_pm_qos_latency_show(struct device *dev,
 	int offset = 0;
 
 	for (i = 0; i < host->pm_qos.num_groups; i++) {
-		ret = snprintf(&buf[offset], PAGE_SIZE,
+		if (offset >= PAGE_SIZE - 1)
+			break;
+
+		ret = scnprintf(&buf[offset], PAGE_SIZE - offset,
 			"cpu group #%d(mask=0x%lx): %d\n", i,
 			host->pm_qos.groups[i].mask.bits[0],
 			host->pm_qos.groups[i].latency_us);
@@ -2056,10 +2133,12 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 		if (ret)
 			goto free_groups;
 		host->pm_qos.groups[i].mask.bits[0] = mask;
-		if (!cpumask_subset(&host->pm_qos.groups[i].mask,
+		if (cpumask_empty(&host->pm_qos.groups[i].mask) ||
+		    !cpumask_subset(&host->pm_qos.groups[i].mask,
 			cpu_possible_mask)) {
 			dev_err(host->hba->dev, "%s: invalid mask 0x%x for cpu group\n",
 				__func__, mask);
+			ret = -EINVAL;
 			goto free_groups;
 		}
 
@@ -2084,7 +2163,7 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 
 	ret = of_property_read_u32(node, "qcom,pm-qos-default-cpu",
 		&host->pm_qos.default_cpu);
-	if (ret || host->pm_qos.default_cpu > num_possible_cpus())
+	if (ret || host->pm_qos.default_cpu >= host->pm_qos.num_groups)
 		host->pm_qos.default_cpu = 0;
 
 	/*
@@ -2161,14 +2240,26 @@ static void ufs_qcom_pm_qos_suspend(struct ufs_qcom_host *host)
 
 static void ufs_qcom_pm_qos_remove(struct ufs_qcom_host *host)
 {
+	unsigned long flags;
 	int i;
 
 	if (!host->pm_qos.groups)
 		return;
 
+	device_remove_file(host->hba->var->dev,
+		&host->pm_qos.enable_attr);
+	device_remove_file(host->hba->var->dev,
+		&host->pm_qos.latency_attr);
+
+	spin_lock_irqsave(host->hba->host->host_lock, flags);
+	host->pm_qos.is_enabled = false;
+	spin_unlock_irqrestore(host->hba->host->host_lock, flags);
+
+	destroy_workqueue(host->pm_qos.workq);
+	host->pm_qos.workq = NULL;
+
 	for (i = 0; i < host->pm_qos.num_groups; i++)
 		pm_qos_remove_request(&host->pm_qos.groups[i].req);
-	destroy_workqueue(host->pm_qos.workq);
 
 	kfree(host->pm_qos.groups);
 	host->pm_qos.groups = NULL;
@@ -2207,6 +2298,7 @@ static int ufs_qcom_parse_reg_info(struct ufs_qcom_host *host, char *name,
 	struct ufs_vreg *vreg = NULL;
 	struct device *dev = host->hba->dev;
 	struct device_node *np = dev->of_node;
+	struct device_node *supply;
 
 	if (!np) {
 		dev_err(dev, "%s: non DT initialization\n", __func__);
@@ -2214,12 +2306,15 @@ static int ufs_qcom_parse_reg_info(struct ufs_qcom_host *host, char *name,
 	}
 
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", name);
-	if (!of_parse_phandle(np, prop_name, 0)) {
+	supply = of_parse_phandle(np, prop_name, 0);
+	if (!supply) {
 		dev_info(dev, "%s: Unable to find %s regulator, assuming enabled\n",
 			 __func__, prop_name);
 		ret = -ENODEV;
 		goto out;
 	}
+
+	of_node_put(supply);
 
 	vreg = devm_kzalloc(dev, sizeof(*vreg), GFP_KERNEL);
 	if (!vreg)
@@ -2244,6 +2339,7 @@ static int ufs_qcom_parse_reg_info(struct ufs_qcom_host *host, char *name,
 		ret = PTR_ERR(vreg->reg);
 		dev_err(dev, "%s: %s get failed, err=%d\n",
 			__func__, vreg->name, ret);
+		goto out;
 	}
 
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-min-uV", name);
@@ -2396,7 +2492,9 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	err = ufs_qcom_parse_reg_info(host, "qcom,vddp-ref-clk",
 				      &host->vddp_ref_clk);
 
-	phy_init(host->generic_phy);
+	err = phy_init(host->generic_phy);
+	if (err)
+		goto out_bus_only;
 
 	if (host->vddp_ref_clk) {
 		err = ufs_qcom_enable_vreg(dev, host->vddp_ref_clk);
@@ -2425,7 +2523,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		if (err) {
 			dev_err(dev, "%s: failed vccq2-parent set load: %d\n",
 				__func__, err);
-			goto out_disable_vddp;
+			goto out_set_load_vccq_parent;
 		}
 	}
 
@@ -2468,8 +2566,10 @@ out_disable_vddp:
 		ufs_qcom_disable_vreg(dev, host->vddp_ref_clk);
 out_unregister_bus:
 	phy_exit(host->generic_phy);
-	msm_bus_scale_unregister_client(host->bus_vote.client_handle);
+out_bus_only:
+	ufs_qcom_bus_unregister(host);
 out_variant_clear:
+	ufs_qcom_pm_qos_remove(host);
 	devm_kfree(dev, host);
 	ufshcd_set_variant(hba, NULL);
 out:
@@ -2480,7 +2580,7 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	msm_bus_scale_unregister_client(host->bus_vote.client_handle);
+	ufs_qcom_bus_unregister(host);
 	ufs_qcom_disable_lane_clks(host);
 	if (host->is_phy_pwr_on) {
 		phy_power_off(host->generic_phy);
@@ -2495,8 +2595,9 @@ static int ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(struct ufs_hba *hba,
 						       u32 clk_40ns_cycles)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	int err;
+	int err, restore_err;
 	u32 core_clk_ctrl_reg, clk_cycles;
+	u32 old_core_clk_ctrl_reg, old_clk_cycles = 0;
 	u32 mask = DME_VS_CORE_CLK_CTRL_MAX_CORE_CLK_1US_CYCLES_MASK;
 	u32 offset = 0;
 
@@ -2509,15 +2610,31 @@ static int ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(struct ufs_hba *hba,
 	if (clk_1us_cycles > mask)
 		return -EINVAL;
 
+	if (host->hw_ver.major >= 4 &&
+	    clk_40ns_cycles > PA_VS_CORE_CLK_40NS_CYCLES_MASK)
+		return -EINVAL;
+
 	err = ufshcd_dme_get(hba,
 			    UIC_ARG_MIB(DME_VS_CORE_CLK_CTRL),
 			    &core_clk_ctrl_reg);
 	if (err)
 		goto out;
 
-	core_clk_ctrl_reg &= ~mask;
-	core_clk_ctrl_reg |= clk_1us_cycles;
-	core_clk_ctrl_reg <<= offset;
+	if (host->hw_ver.major >= 4) {
+		err = ufshcd_dme_get(hba,
+				    UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES),
+				    &clk_cycles);
+		if (err)
+			goto out;
+	}
+
+	/* Preserve the original timing configuration for recovery. */
+	old_core_clk_ctrl_reg = core_clk_ctrl_reg;
+	if (host->hw_ver.major >= 4)
+		old_clk_cycles = clk_cycles;
+
+	core_clk_ctrl_reg &= ~(mask << offset);
+	core_clk_ctrl_reg |= clk_1us_cycles << offset;
 
 	/* Clear CORE_CLK_DIV_EN */
 	core_clk_ctrl_reg &= ~DME_VS_CORE_CLK_CTRL_CORE_CLK_DIV_EN_BIT;
@@ -2525,28 +2642,42 @@ static int ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(struct ufs_hba *hba,
 	err = ufshcd_dme_set(hba,
 			    UIC_ARG_MIB(DME_VS_CORE_CLK_CTRL),
 			    core_clk_ctrl_reg);
+	if (err)
+		goto restore_core;
 
 	/* UFS host controller V4.0.0 onwards needs to program
 	 * PA_VS_CORE_CLK_40NS_CYCLES attribute per programmed frequency of
 	 * unipro core clk of UFS host controller.
 	 */
 	if (!err && (host->hw_ver.major >= 4)) {
-		if (clk_40ns_cycles > PA_VS_CORE_CLK_40NS_CYCLES_MASK)
-			return -EINVAL;
-
-		err = ufshcd_dme_get(hba,
-				    UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES),
-				    &clk_cycles);
-		if (err)
-			goto out;
-
 		clk_cycles &= ~PA_VS_CORE_CLK_40NS_CYCLES_MASK;
 		clk_cycles |= clk_40ns_cycles;
 
 		err = ufshcd_dme_set(hba,
 				    UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES),
 				    clk_cycles);
+		if (err)
+			goto restore_cycles;
 	}
+	goto out;
+
+restore_cycles:
+	restore_err = ufshcd_dme_set(hba,
+			UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES),
+			old_clk_cycles);
+	if (restore_err)
+		dev_err(hba->dev,
+			"%s: failed to restore 40ns timing: %d\n",
+			__func__, restore_err);
+
+restore_core:
+	restore_err = ufshcd_dme_set(hba,
+			UIC_ARG_MIB(DME_VS_CORE_CLK_CTRL),
+			old_core_clk_ctrl_reg);
+	if (restore_err)
+		dev_err(hba->dev,
+			"%s: failed to restore core timing: %d\n",
+			__func__, restore_err);
 out:
 	return err;
 }
@@ -2555,17 +2686,27 @@ static int ufs_qcom_clk_scale_up_pre_change(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	struct ufs_pa_layer_attr *attr = &host->dev_req_params;
-	int err = 0;
+	u32 old_sys1clk;
+	int err;
 
 	if (!ufs_qcom_cap_qunipro(host))
-		goto out;
+		return 0;
 
-	if (attr)
-		__ufs_qcom_cfg_timers(hba, attr->gear_rx, attr->pwr_rx,
-				      attr->hs_rate, false, true);
+	old_sys1clk = ufshcd_readl(hba, REG_UFS_SYS1CLK_1US);
+
+	err = __ufs_qcom_cfg_timers(hba, attr->gear_rx,
+				    attr->pwr_rx, attr->hs_rate,
+				    false, true);
+	if (err)
+		goto restore_timer;
 
 	err = ufs_qcom_set_dme_vs_core_clk_ctrl_max_freq_mode(hba);
-out:
+	if (!err)
+		return 0;
+
+restore_timer:
+	ufshcd_writel(hba, old_sys1clk, REG_UFS_SYS1CLK_1US);
+	mb();
 	return err;
 }
 
@@ -2573,38 +2714,44 @@ static int ufs_qcom_clk_scale_down_post_change(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	struct ufs_pa_layer_attr *attr = &host->dev_req_params;
-	int err = 0;
 	struct ufs_clk_info *clki;
-	struct list_head *head = &hba->clk_list_head;
 	u32 curr_freq = 0;
+	u32 old_sys1clk;
+	int err;
 
 	if (!ufs_qcom_cap_qunipro(host))
 		return 0;
 
-	if (attr)
-		ufs_qcom_cfg_timers(hba, attr->gear_rx, attr->pwr_rx,
-				    attr->hs_rate, false);
-
-	list_for_each_entry(clki, head, list) {
-		if (!IS_ERR_OR_NULL(clki->clk) &&
-			(!strcmp(clki->name, "core_clk_unipro"))) {
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (!clki->name || IS_ERR_OR_NULL(clki->clk))
+			continue;
+		if (!strcmp(clki->name, "core_clk_unipro")) {
 			curr_freq = clk_get_rate(clki->clk);
 			break;
 		}
 	}
 
-	switch (curr_freq) {
-	case 37500000:
-		err = ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(hba, 38, 2);
-		break;
-	case 75000000:
-		err = ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(hba, 75, 3);
-		break;
-	default:
-		err = -EINVAL;
-		break;
-	}
+	if (curr_freq != 37500000 && curr_freq != 75000000)
+		return -EINVAL;
 
+	old_sys1clk = ufshcd_readl(hba, REG_UFS_SYS1CLK_1US);
+
+	err = ufs_qcom_cfg_timers(hba, attr->gear_rx,
+				 attr->pwr_rx, attr->hs_rate, false);
+	if (err)
+		goto restore_timer;
+
+	if (curr_freq == 37500000)
+		err = ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(hba, 38, 2);
+	else
+		err = ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(hba, 75, 3);
+
+	if (!err)
+		return 0;
+
+restore_timer:
+	ufshcd_writel(hba, old_sys1clk, REG_UFS_SYS1CLK_1US);
+	mb();
 	return err;
 }
 
@@ -2624,7 +2771,8 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba,
 		if (!scale_up)
 			err = ufs_qcom_clk_scale_down_post_change(hba);
 
-		ufs_qcom_update_bus_bw_vote(host);
+		if (!err)
+			ufs_qcom_update_bus_bw_vote(host);
 		break;
 	default:
 		dev_err(hba->dev, "%s: invalid status %d\n", __func__, status);
@@ -2632,7 +2780,7 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba,
 		break;
 	}
 
-	if (!err)
+	if (!err && status == POST_CHANGE)
 		atomic_set(&host->scale_up, scale_up);
 	return err;
 }

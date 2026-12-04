@@ -856,8 +856,19 @@ static int ufsdbg_host_regs_show(struct seq_file *file, void *data)
 {
 	struct ufs_hba *hba = (struct ufs_hba *)file->private;
 
-	pm_runtime_get_sync(hba->dev);
-	ufshcd_hold(hba, false);
+	int ret;
+
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return ret;
+	}
+
+	ret = ufshcd_hold(hba, false);
+	if (ret) {
+		pm_runtime_put_sync(hba->dev);
+		return ret;
+	}
 	ufsdbg_pr_buf_to_std(hba, 0, UFSHCI_REG_SPACE_SIZE / sizeof(u32),
 				"host regs", file);
 	ufshcd_release(hba, false);
@@ -1206,12 +1217,23 @@ static int ufsdbg_config_pwr_mode(struct ufs_hba *hba,
 {
 	int ret = 0;
 	bool scale_up = false;
+	bool entered_hibern8 = false;
+	int exit_ret;
 	u32 scale_down_gear = ufshcd_vops_get_scale_down_gear(hba);
 
-	pm_runtime_get_sync(hba->dev);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return ret;
+	}
+	ret = 0;
 	/* let's not get into low power until clock scaling is completed */
 	hba->ufs_stats.clk_hold.ctx = DBGFS_CFG_PWR_MODE;
-	ufshcd_hold(hba, false);
+	ret = ufshcd_hold(hba, false);
+	if (ret) {
+		pm_runtime_put_sync(hba->dev);
+		return ret;
+	}
 	down_write(&hba->lock);
 	ufshcd_scsi_block_requests(hba);
 	if (ufshcd_wait_for_doorbell_clr(hba, DOORBELL_CLR_TOUT_US)) {
@@ -1243,20 +1265,36 @@ static int ufsdbg_config_pwr_mode(struct ufs_hba *hba,
 			ret = ufshcd_uic_hibern8_enter(hba);
 			if (ret)
 				goto out;
+			entered_hibern8 = true;
 		}
 
 		ret = ufshcd_scale_clks(hba, scale_up);
+
+		if (entered_hibern8) {
+			exit_ret = ufshcd_uic_hibern8_exit(hba);
+			if (exit_ret) {
+				dev_err(hba->dev,
+					"%s: Hibern8 exit failed: %d\n",
+					__func__, exit_ret);
+				if (!ret)
+					ret = exit_ret;
+			}
+		}
+
 		if (ret)
 			goto out;
 
-		if (ufshcd_is_auto_hibern8_supported(hba) &&
-		    hba->hibern8_on_idle.is_enabled)
-			ret = ufshcd_uic_hibern8_exit(hba);
-
 		if (scale_up) {
 			ret = ufshcd_change_power_mode(hba, desired_pwr_mode);
-			if (ret)
-				ufshcd_scale_clks(hba, false);
+			if (ret) {
+				int rollback_ret;
+
+				rollback_ret = ufshcd_scale_clks(hba, false);
+				if (rollback_ret)
+					dev_err(hba->dev,
+						"%s: manual clock rollback failed: %d\n",
+						__func__, rollback_ret);
+			}
 		}
 	} else {
 		ret = ufshcd_change_power_mode(hba, desired_pwr_mode);
@@ -1282,8 +1320,15 @@ static ssize_t ufsdbg_power_mode_write(struct file *file,
 	int ret;
 	int idx = 0;
 
+	if (cnt < 6 || cnt > BUFF_LINE_SIZE)
+		return -EINVAL;
+
 	ret = simple_write_to_buffer(pwr_mode_str, BUFF_LINE_SIZE,
 		&buff_pos, ubuf, cnt);
+	if (ret < 0)
+		return ret;
+	if (ret != cnt)
+		return -EFAULT;
 
 	pwr_mode.gear_rx = pwr_mode_str[idx++] - '0';
 	pwr_mode.gear_tx = pwr_mode_str[idx++] - '0';
@@ -1313,7 +1358,7 @@ static ssize_t ufsdbg_power_mode_write(struct file *file,
 		dev_err(hba->dev,
 			"%s: failed to configure new power parameters, ret = %d\n",
 			__func__, ret);
-		return cnt;
+		return ret;
 	}
 
 	ret = ufsdbg_config_pwr_mode(hba, &final_pwr_mode);
@@ -1326,7 +1371,7 @@ static ssize_t ufsdbg_power_mode_write(struct file *file,
 			"%s: ufshcd_config_pwr_mode failed, ret=%d\n",
 			__func__, ret);
 
-	return cnt;
+	return ret ? ret : cnt;
 }
 
 static int ufsdbg_power_mode_open(struct inode *inode, struct file *file)

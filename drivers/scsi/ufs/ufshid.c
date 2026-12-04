@@ -40,6 +40,7 @@
 
 static int ufshid_create_sysfs(struct ufshid_dev *hid);
 static void ufshid_remove_sysfs(struct ufshid_dev *hid);
+static void ufshid_allow_enter_suspend(struct ufshid_dev *hid);
 
 inline int ufshid_get_state(struct ufsf_feature *ufsf)
 {
@@ -67,7 +68,11 @@ static int ufshid_read_attr(struct ufshid_dev *hid, u8 idn, u32 *attr_val)
 	struct ufs_hba *hba = hid->ufsf->hba;
 	int ret = 0;
 
-	pm_runtime_get_sync(hba->dev);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return ret;
+	}
 
 	ret = ufsf_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR, idn, 0,
 				    attr_val);
@@ -93,7 +98,11 @@ static int ufshid_write_attr(struct ufshid_dev *hid, u8 idn, u32 val)
 	struct ufs_hba *hba = hid->ufsf->hba;
 	int ret = 0;
 
-	pm_runtime_get_sync(hba->dev);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return ret;
+	}
 
 	ret = ufsf_query_attr_retry(hba, UPIU_QUERY_OPCODE_WRITE_ATTR, idn, 0,
 				    &val);
@@ -160,13 +169,15 @@ err_out:
 static int ufshid_get_analyze_and_issue_execute(struct ufshid_dev *hid)
 {
 	u32 attr_val;
-	int frag_level;
+	int frag_level, ret;
 
-	if (ufshid_write_attr(hid, QUERY_ATTR_IDN_HID_OPERATION,
-			      HID_OP_EXECUTE))
-		return -EINVAL;
-	if (ufshid_read_attr(hid, QUERY_ATTR_IDN_HID_FRAG_LEVEL, &attr_val))
-		return -EINVAL;
+	ret = ufshid_write_attr(hid, QUERY_ATTR_IDN_HID_OPERATION,
+			       HID_OP_EXECUTE);
+	if (ret)
+		return ret;
+	ret = ufshid_read_attr(hid, QUERY_ATTR_IDN_HID_FRAG_LEVEL, &attr_val);
+	if (ret)
+		return ret;
 
 	frag_level = attr_val & HID_FRAG_LEVEL_MASK;
 	HID_DEBUG(hid, "Frag_lv %d Freg_stat %d HID_need_exec %d", frag_level,
@@ -183,12 +194,15 @@ static int ufshid_get_analyze_and_issue_execute(struct ufshid_dev *hid)
 static int ufshid_issue_disable(struct ufshid_dev *hid)
 {
 	u32 attr_val;
+	int ret;
 
-	if (ufshid_write_attr(hid, QUERY_ATTR_IDN_HID_OPERATION,
-			      HID_OP_DISABLE))
-		return -EINVAL;
-	if (ufshid_read_attr(hid, QUERY_ATTR_IDN_HID_FRAG_LEVEL, &attr_val))
-		return -EINVAL;
+	ret = ufshid_write_attr(hid, QUERY_ATTR_IDN_HID_OPERATION,
+			       HID_OP_DISABLE);
+	if (ret)
+		return ret;
+	ret = ufshid_read_attr(hid, QUERY_ATTR_IDN_HID_FRAG_LEVEL, &attr_val);
+	if (ret)
+		return ret;
 
 	HID_DEBUG(hid, "Frag_lv %d Freg_stat %d HID_need_exec %d",
 		  attr_val & HID_FRAG_LEVEL_MASK,
@@ -201,37 +215,48 @@ static int ufshid_issue_disable(struct ufshid_dev *hid)
 /*
  * Lock status: hid_sysfs lock was held when called.
  */
-static void ufshid_auto_hibern8_enable(struct ufshid_dev *hid, unsigned int val)
+static int ufshid_auto_hibern8_enable(struct ufshid_dev *hid, unsigned int val)
 {
 	struct ufs_hba *hba = hid->ufsf->hba;
 	unsigned long flags;
-	u32 reg;
+	u32 reg, target;
+	int ret;
 
 	val = !!val;
 
 	/* Update auto hibern8 timer value if supported */
 	if (!ufshcd_is_auto_hibern8_supported(hba))
-		return;
+		return 0;
 
-	pm_runtime_get_sync(hba->dev);
-	ufshcd_hold_all(hba);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return ret;
+	}
+	ret = ufshcd_hold_all(hba);
+	if (ret) {
+		pm_runtime_put_sync(hba->dev);
+		return ret;
+	}
 	down_write(&hba->lock);
 	ufshcd_scsi_block_requests(hba);
 	/* wait for all the outstanding requests to finish */
-	ufshcd_wait_for_doorbell_clr(hba, U64_MAX);
+	ret = ufshcd_wait_for_doorbell_clr(hba, USEC_PER_SEC);
+	if (ret)
+		goto out_release;
 	spin_lock_irqsave(hba->host->host_lock, flags);
 
 	reg = ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
 	INFO_MSG("ahit-reg 0x%X", reg);
 
-	if (val ^ (reg == hba->ahit)) {
+	target = val ? hba->ahit : HID_AUTO_HIBERN8_DISABLE;
+	if (reg != target) {
 		ufshcd_writel(hba, val ? hba->ahit : HID_AUTO_HIBERN8_DISABLE,
 			      REG_AUTO_HIBERNATE_IDLE_TIMER);
 		/* Make sure the timer gets applied before further operations */
 		mb();
 
 		INFO_MSG("[Before] is_auto_enabled %d", hid->is_auto_enabled);
-		hid->is_auto_enabled = val;
 
 		reg = ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
 		INFO_MSG("[After] is_auto_enabled %d ahit-reg 0x%X",
@@ -241,20 +266,33 @@ static void ufshid_auto_hibern8_enable(struct ufshid_dev *hid, unsigned int val)
 			 hid->is_auto_enabled);
 	}
 
+	hid->is_auto_enabled = !!(reg & UFSHCI_AHIBERN8_TIMER_MASK);
+	ret = reg == target ? 0 : -EIO;
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+out_release:
 	ufshcd_scsi_unblock_requests(hba);
 	up_write(&hba->lock);
 	ufshcd_release_all(hba);
 	pm_runtime_put_sync(hba->dev);
+	return ret;
 }
 
-static void ufshid_block_enter_suspend(struct ufshid_dev *hid)
+static int ufshid_block_enter_suspend(struct ufshid_dev *hid)
 {
 	struct ufs_hba *hba = hid->ufsf->hba;
 	unsigned long flags;
+	int ret;
 
-	pm_runtime_get_sync(hba->dev);
-	ufshcd_hold_all(hba);
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return ret;
+	}
+	ret = ufshcd_hold_all(hba);
+	if (ret) {
+		pm_runtime_put_sync(hba->dev);
+		return ret;
+	}
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	HID_DEBUG(hid,
@@ -264,21 +302,31 @@ static void ufshid_block_enter_suspend(struct ufshid_dev *hid)
 		  hba->clk_gating.active_reqs,
 		  hba->hibern8_on_idle.active_reqs);
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+	return 0;
 }
 
 /*
  * Lock status: hid_sysfs lock was held when called.
  */
-static void ufshid_trigger_on(struct ufshid_dev *hid)
+static int ufshid_trigger_on(struct ufshid_dev *hid)
 {
+	int ret;
+
+	ret = ufshid_block_enter_suspend(hid);
+	if (ret)
+		return ret;
+
+	ret = ufshid_auto_hibern8_enable(hid, 0);
+	if (ret) {
+		ufshid_allow_enter_suspend(hid);
+		return ret;
+	}
+
 	hid->hid_trigger = true;
 	HID_DEBUG(hid, "trigger 0 -> 1");
 
-	ufshid_block_enter_suspend(hid);
-
-	ufshid_auto_hibern8_enable(hid, 0);
-
 	schedule_delayed_work(&hid->hid_trigger_work, 0);
+	return 0;
 }
 
 static void ufshid_allow_enter_suspend(struct ufshid_dev *hid)
@@ -305,12 +353,25 @@ static void ufshid_allow_enter_suspend(struct ufshid_dev *hid)
  */
 static void ufshid_trigger_off(struct ufshid_dev *hid)
 {
+	int ret;
+
+	if (!hid->hid_trigger)
+		return;
+
 	hid->hid_trigger = false;
 	HID_DEBUG(hid, "hid_trigger 1 -> 0");
 
-	ufshid_issue_disable(hid);
+	ret = ufshid_issue_disable(hid);
+	if (ret)
+		dev_err_ratelimited(hid->ufsf->hba->dev,
+			"%s: HID disable failed: %d\n",
+			__func__, ret);
 
-	ufshid_auto_hibern8_enable(hid, 1);
+	ret = ufshid_auto_hibern8_enable(hid, 1);
+	if (ret)
+		dev_err_ratelimited(hid->ufsf->hba->dev,
+			"%s: AH8 restoration failed: %d\n",
+			__func__, ret);
 
 	ufshid_allow_enter_suspend(hid);
 }
@@ -324,19 +385,17 @@ static void ufshid_trigger_work_fn(struct work_struct *dwork)
 	hid = container_of(dwork, struct ufshid_dev, hid_trigger_work.work);
 	hba = hid->ufsf->hba;
 
-	if (ufshid_is_not_present(hid))
-		return;
-
-	HID_DEBUG(hid, "start hid_trigger_work_fn");
-
-	ret = ufshid_get_analyze_and_issue_execute(hid);
-
 	mutex_lock(&hid->sysfs_lock);
-	if (!hid->hid_trigger) {
+
+	if (ufshid_is_not_present(hid) || !hid->hid_trigger) {
 		HID_DEBUG(hid, "hid_trigger == false, return");
 		mutex_unlock(&hid->sysfs_lock);
 		return;
 	}
+
+	HID_DEBUG(hid, "start hid_trigger_work_fn");
+
+	ret = ufshid_get_analyze_and_issue_execute(hid);
 
 	if (ret == HID_NOT_REQUIRED) {
 		ufshid_trigger_off(hid);
@@ -348,12 +407,12 @@ static void ufshid_trigger_work_fn(struct work_struct *dwork)
 	} else {
 		HID_DEBUG(hid, "issue_HID ERR(%X), so resched for retry", ret);
 	}
-	mutex_unlock(&hid->sysfs_lock);
-
-	schedule_delayed_work(&hid->hid_trigger_work,
-			      msecs_to_jiffies(hid->hid_trigger_delay));
+	if (!ufshid_is_not_present(hid) && hid->hid_trigger)
+		schedule_delayed_work(&hid->hid_trigger_work,
+				      msecs_to_jiffies(hid->hid_trigger_delay));
 
 	HID_DEBUG(hid, "end hid_trigger_work_fn");
+	mutex_unlock(&hid->sysfs_lock);
 }
 
 void ufshid_set_init_state(struct ufsf_feature *ufsf)
@@ -368,7 +427,10 @@ void ufshid_init(struct ufsf_feature *ufsf)
 	INFO_MSG("HID_INIT_START");
 
 	hid = ufsf->hid_dev;
-	BUG_ON(!hid);
+	if (!hid) {
+		ufshid_set_state(ufsf, HID_FAILED);
+		return;
+	}
 
 	hid->hid_trigger = false;
 	hid->hid_trigger_delay = HID_TRIGGER_WORKER_DELAY_MS_DEFAULT;
@@ -490,15 +552,13 @@ static ssize_t ufshid_sysfs_store_trigger(struct ufshid_dev *hid,
 					  const char *buf, size_t count)
 {
 	unsigned long val;
-	struct ufs_hba *hba;
+	int ret;
 
 	if (kstrtoul(buf, 0, &val))
 		return -EINVAL;
 
 	if (val != 0 && val != 1)
 		return -EINVAL;
-
-	hba = hid->ufsf->hba;
 
 	INFO_MSG("HID_trigger(input) %lu", val);
 
@@ -509,7 +569,9 @@ static ssize_t ufshid_sysfs_store_trigger(struct ufshid_dev *hid,
 		if (hid->hid_trigger)
 			ufshid_trigger_off(hid);
 	} else {
-		ufshid_trigger_on(hid);
+		ret = ufshid_trigger_on(hid);
+		if (ret)
+			return ret;
 	}
 
 	return count;
@@ -564,6 +626,7 @@ static ssize_t ufshid_sysfs_store_debug(struct ufshid_dev *hid, const char *buf,
 	if (val != 0 && val != 1)
 		return -EINVAL;
 
+	hid->hid_debug = !!val;
 	INFO_MSG("debug %d", hid->hid_debug);
 
 	return count;
@@ -646,7 +709,7 @@ static ssize_t ufshid_sysfs_store_block_suspend(struct ufshid_dev *hid,
 						const char *buf, size_t count)
 {
 	unsigned long val;
-	struct ufs_hba *hba;
+	int ret;
 
 	if (kstrtoul(buf, 0, &val))
 		return -EINVAL;
@@ -654,13 +717,14 @@ static ssize_t ufshid_sysfs_store_block_suspend(struct ufshid_dev *hid,
 	if (val != 0 && val != 1)
 		return -EINVAL;
 
-	hba = hid->ufsf->hba;
-
 	if (hid->block_suspend ^ val) {
-		if (val)
-			ufshid_block_enter_suspend(hid);
-		else
+		if (val) {
+			ret = ufshid_block_enter_suspend(hid);
+			if (ret)
+				return ret;
+		} else {
 			ufshid_allow_enter_suspend(hid);
+		}
 
 		INFO_MSG("[Before] block_suspend %d", hid->block_suspend);
 		hid->block_suspend = val;
@@ -686,6 +750,7 @@ static ssize_t ufshid_sysfs_store_auto_hibern8_enable(struct ufshid_dev *hid,
 						      size_t count)
 {
 	unsigned long val;
+	int ret;
 
 	if (kstrtoul(buf, 0, &val))
 		return -EINVAL;
@@ -693,7 +758,9 @@ static ssize_t ufshid_sysfs_store_auto_hibern8_enable(struct ufshid_dev *hid,
 	if (val != 0 && val != 1)
 		return -EINVAL;
 
-	ufshid_auto_hibern8_enable(hid, val);
+	ret = ufshid_auto_hibern8_enable(hid, val);
+	if (ret)
+		return ret;
 
 	return count;
 }
@@ -737,7 +804,10 @@ static ssize_t ufshid_attr_show(struct kobject *kobj, struct attribute *attr,
 		return -ENODEV;
 
 	mutex_lock(&hid->sysfs_lock);
-	error = entry->show(hid, page);
+	if (ufshid_is_not_present(hid))
+		error = -ENODEV;
+	else
+		error = entry->show(hid, page);
 	mutex_unlock(&hid->sysfs_lock);
 
 	return error;
@@ -759,7 +829,10 @@ static ssize_t ufshid_attr_store(struct kobject *kobj, struct attribute *attr,
 		return -ENODEV;
 
 	mutex_lock(&hid->sysfs_lock);
-	error = entry->store(hid, page, length);
+	if (ufshid_is_not_present(hid))
+		error = -ENODEV;
+	else
+		error = entry->store(hid, page, length);
 	mutex_unlock(&hid->sysfs_lock);
 
 	return error;

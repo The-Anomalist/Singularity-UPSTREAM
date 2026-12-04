@@ -125,7 +125,9 @@ static int ufshcd_program_key(struct ufs_hba *hba,
 	u32 slot_offset = hba->crypto_cfg_register + slot * sizeof(*cfg);
 	int err;
 
-	ufshcd_hold(hba, false);
+	err = ufshcd_hold(hba, false);
+	if (err)
+		return err;
 
 	if (hba->var->vops->program_key) {
 		err = hba->var->vops->program_key(hba, cfg, slot);
