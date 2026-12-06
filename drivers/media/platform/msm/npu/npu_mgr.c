@@ -784,9 +784,12 @@ static void npu_update_pwr_work(struct work_struct *work)
 int npu_host_update_power(struct npu_device *npu_dev)
 {
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
+	unsigned long flags;
 
-	if (host_ctx->wq)
+	spin_lock_irqsave(&host_ctx->bridge_mbox_lock, flags);
+	if (!READ_ONCE(host_ctx->dev_shuttingdown) && host_ctx->wq)
 		queue_work(host_ctx->wq, &host_ctx->update_pwr_work);
+	spin_unlock_irqrestore(&host_ctx->bridge_mbox_lock, flags);
 
 	return 0;
 }
@@ -808,35 +811,6 @@ int npu_host_init(struct npu_device *npu_dev)
 	atomic_set(&host_ctx->ipc_trans_id, 1);
 
 	host_ctx->npu_dev = npu_dev;
-	host_ctx->nb.notifier_call = npu_notifier_cb;
-	host_ctx->notif_hdle = subsys_notif_register_notifier("npu",
-		&host_ctx->nb);
-	if (IS_ERR(host_ctx->notif_hdle)) {
-		NPU_ERR("register event notification failed\n");
-		ret = PTR_ERR(host_ctx->notif_hdle);
-		host_ctx->notif_hdle = NULL;
-		goto fail;
-	}
-
-	host_ctx->reboot_nb.notifier_call = npu_reboot_handler;
-	ret = register_reboot_notifier(&host_ctx->reboot_nb);
-	if (ret) {
-		NPU_ERR("register reboot notifier failed\n");
-		goto fail;
-	}
-
-	reboot_registered = true;
-
-	host_ctx->panic_nb.notifier_call = npu_panic_handler;
-	ret = atomic_notifier_chain_register(&panic_notifier_list,
-		&host_ctx->panic_nb);
-	if (ret) {
-		NPU_ERR("register panic notifier failed\n");
-		goto fail;
-	}
-
-	panic_registered = true;
-
 	host_ctx->wq = create_workqueue("npu_general_wq");
 	host_ctx->wq_pri =
 		alloc_workqueue("npu_ipc_wq", WQ_HIGHPRI | WQ_UNBOUND, 0);
@@ -890,6 +864,27 @@ int npu_host_init(struct npu_device *npu_dev)
 	host_ctx->fw_caps_valid = false;
 	host_ctx->fw_caps_err_code = 0;
 
+	/* Publish notifiers only after their work queues, buffers and lists exist. */
+	host_ctx->nb.notifier_call = npu_notifier_cb;
+	host_ctx->notif_hdle = subsys_notif_register_notifier("npu",
+							      &host_ctx->nb);
+	if (IS_ERR(host_ctx->notif_hdle)) {
+		ret = PTR_ERR(host_ctx->notif_hdle);
+		host_ctx->notif_hdle = NULL;
+		goto fail;
+	}
+	host_ctx->reboot_nb.notifier_call = npu_reboot_handler;
+	ret = register_reboot_notifier(&host_ctx->reboot_nb);
+	if (ret)
+		goto fail;
+	reboot_registered = true;
+	host_ctx->panic_nb.notifier_call = npu_panic_handler;
+	ret = atomic_notifier_chain_register(&panic_notifier_list,
+					     &host_ctx->panic_nb);
+	if (ret)
+		goto fail;
+	panic_registered = true;
+
 	return 0;
 
 fail:
@@ -898,17 +893,17 @@ fail:
 			&host_ctx->panic_nb);
 	if (reboot_registered)
 		unregister_reboot_notifier(&host_ctx->reboot_nb);
-	kfree(host_ctx->ipc_msg_buf);
-	kmem_cache_destroy(host_ctx->stats_buf_cache);
-	kmem_cache_destroy(host_ctx->network_cmd_cache);
-	kmem_cache_destroy(host_ctx->misc_cmd_cache);
+	if (host_ctx->notif_hdle)
+		subsys_notif_unregister_notifier(host_ctx->notif_hdle,
+						 &host_ctx->nb);
 	if (host_ctx->wq)
 		destroy_workqueue(host_ctx->wq);
 	if (host_ctx->wq_pri)
 		destroy_workqueue(host_ctx->wq_pri);
-	if (host_ctx->notif_hdle)
-		subsys_notif_unregister_notifier(host_ctx->notif_hdle,
-			&host_ctx->nb);
+	kfree(host_ctx->ipc_msg_buf);
+	kmem_cache_destroy(host_ctx->stats_buf_cache);
+	kmem_cache_destroy(host_ctx->network_cmd_cache);
+	kmem_cache_destroy(host_ctx->misc_cmd_cache);
 	mutex_destroy(&host_ctx->lock);
 	return ret;
 }
@@ -916,18 +911,29 @@ fail:
 void npu_host_deinit(struct npu_device *npu_dev)
 {
 	struct npu_host_ctx *host_ctx = &npu_dev->host_ctx;
+	unsigned long flags;
 
+	/* Close queue producers before draining work which uses the command pools. */
+	spin_lock_irqsave(&host_ctx->bridge_mbox_lock, flags);
+	WRITE_ONCE(host_ctx->dev_shuttingdown, true);
+	spin_unlock_irqrestore(&host_ctx->bridge_mbox_lock, flags);
 	atomic_notifier_chain_unregister(&panic_notifier_list,
 		&host_ctx->panic_nb);
 	unregister_reboot_notifier(&host_ctx->reboot_nb);
+	cancel_work_sync(&host_ctx->load_fw_work);
+	cancel_work_sync(&host_ctx->bridge_mbox_work);
+	cancel_delayed_work_sync(&host_ctx->disable_fw_work);
+	subsys_notif_unregister_notifier(host_ctx->notif_hdle, &host_ctx->nb);
+	npu_disable_irq(npu_dev);
+	destroy_workqueue(host_ctx->wq);
+	destroy_workqueue(host_ctx->wq_pri);
+	host_ctx->wq = NULL;
+	host_ctx->wq_pri = NULL;
 
 	kfree(host_ctx->ipc_msg_buf);
 	kmem_cache_destroy(host_ctx->stats_buf_cache);
 	kmem_cache_destroy(host_ctx->network_cmd_cache);
 	kmem_cache_destroy(host_ctx->misc_cmd_cache);
-	destroy_workqueue(host_ctx->wq);
-	destroy_workqueue(host_ctx->wq_pri);
-	subsys_notif_unregister_notifier(host_ctx->notif_hdle, &host_ctx->nb);
 	mutex_destroy(&host_ctx->lock);
 }
 

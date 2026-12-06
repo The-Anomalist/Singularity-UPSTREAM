@@ -207,6 +207,7 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 	int status = 0;
 	struct hfi_queue_header queue;
 	uint32_t packet_size, new_read_idx;
+	u32 available;
 	size_t read_ptr;
 	size_t offset = 0;
 
@@ -214,6 +215,8 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 		target_que * sizeof(struct hfi_queue_header);
 
 	if ((packet == NULL) || (is_tx_req_set == NULL))
+		return -EINVAL;
+	if (target_que >= ARRAY_SIZE(npu_q_setup))
 		return -EINVAL;
 
 	/* Read the queue */
@@ -224,6 +227,7 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 		queue.qhdr_q_size != npu_q_setup[target_que].size ||
 		queue.qhdr_read_idx >= queue.qhdr_q_size ||
 		queue.qhdr_write_idx >= queue.qhdr_q_size ||
+		(queue.qhdr_read_idx & 3) || (queue.qhdr_write_idx & 3) ||
 		queue.qhdr_start_offset !=
 			npu_q_setup[target_que].start_offset) {
 		NPU_ERR("Invalid Queue header\n");
@@ -254,8 +258,12 @@ static int ipc_queue_read(struct npu_device *npu_dev,
 			target_que,
 			packet_size);
 
-	if ((packet_size == 0) ||
-		(packet_size > NPU_IPC_BUF_LENGTH)) {
+	available = queue.qhdr_write_idx >= queue.qhdr_read_idx ?
+		queue.qhdr_write_idx - queue.qhdr_read_idx :
+		queue.qhdr_q_size - queue.qhdr_read_idx + queue.qhdr_write_idx;
+	if (packet_size < sizeof(struct ipc_msg_header_pkt) ||
+	    (packet_size & 3) || packet_size > NPU_IPC_BUF_LENGTH ||
+	    packet_size > available) {
 		NPU_ERR("Invalid packet size %d\n", packet_size);
 		status = -EINVAL;
 		goto exit;

@@ -177,6 +177,8 @@ struct npu_pwrctrl {
 
 	struct npu_pwrlevel pwrlevels[NPU_MAX_PWRLEVELS];
 	uint32_t active_pwrlevel;
+	/* A partial clock/FW transition must not hit the unchanged-level shortcut. */
+	bool clocks_unknown;
 	uint32_t default_pwrlevel;
 	uint32_t max_pwrlevel;
 	uint32_t min_pwrlevel;
@@ -185,6 +187,8 @@ struct npu_pwrctrl {
 	struct device *devbw[NPU_MAX_BW_DEVS];
 	uint32_t devbw_num;
 	uint32_t bwmon_enabled;
+	/* Suspend references owned by NPU, one bit per devbw device. */
+	u32 devbw_suspended;
 	uint32_t uc_pwrlevel;
 	uint32_t cdsprm_pwrlevel;
 	uint32_t fmax_pwrlevel;
@@ -285,6 +289,7 @@ struct npu_device {
 	struct npu_mbox *mbox_aop;
 	struct npu_mbox mbox[NPU_MAX_MBOX_NUM];
 	struct mbox_bridge_data mbox_bridge_data;
+	bool mbox_controller_registered;
 
 	struct thermal_cooling_device *tcdev;
 	struct npu_pwrctrl pwrctrl;

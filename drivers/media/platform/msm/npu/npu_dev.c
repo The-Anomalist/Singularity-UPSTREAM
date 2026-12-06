@@ -223,13 +223,12 @@ static const struct thermal_cooling_device_ops npu_cooling_ops = {
 static ssize_t caps_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	size_t ret = 0;
+	ssize_t ret;
 	struct npu_device *npu_dev = dev_get_drvdata(dev);
 
 	if (!npu_enable_core_power(npu_dev)) {
-		if (scnprintf(buf, PAGE_SIZE, "hw_version :0x%X",
-			REGR(npu_dev, NPU_HW_VERSION)) < 0)
-			ret = -EINVAL;
+		ret = scnprintf(buf, PAGE_SIZE, "hw_version :0x%X\n",
+				REGR(npu_dev, NPU_HW_VERSION));
 		npu_disable_core_power(npu_dev);
 	} else
 		ret = -EPERM;
@@ -322,7 +321,9 @@ static ssize_t perf_mode_override_store(struct device *dev,
 	val = min(val, npu_dev->pwrctrl.num_pwrlevels);
 	NPU_INFO("setting perf mode to %d\n", val);
 	client.npu_dev = npu_dev;
-	npu_host_set_perf_mode(&client, 0, val);
+	rc = npu_host_set_perf_mode(&client, 0, val);
+	if (rc)
+		return rc;
 
 	return count;
 }
@@ -620,6 +621,7 @@ void npu_disable_core_power(struct npu_device *npu_dev)
 		pwr->uc_pwrlevel = pwr->max_pwrlevel;
 		pwr->cdsprm_pwrlevel = pwr->max_pwrlevel;
 		pwr->cur_dcvs_activity = pwr->num_pwrlevels;
+		pwr->clocks_unknown = false;
 		NPU_DBG("setting back to power level=%d\n",
 			pwr->active_pwrlevel);
 	}
@@ -718,7 +720,8 @@ int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 		npu_dev->pwrctrl.cdsprm_pwrlevel);
 
 	/* if the same as current, dont do anything */
-	if (pwr_level_to_set == pwr->active_pwrlevel) {
+	if (!pwr->clocks_unknown &&
+	    pwr_level_to_set == pwr->active_pwrlevel) {
 		NPU_DBG("power level %d doesn't change\n", pwr_level_to_set);
 		return 0;
 	}
@@ -740,7 +743,7 @@ int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 		if (pwr->active_pwrlevel < pwr_level_to_set) {
 			NPU_WARN("remain current power level [%d]\n",
 				pwr->active_pwrlevel);
-			return 0;
+			return ret;
 		}
 
 		ret = 0;
@@ -766,18 +769,20 @@ int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 			NPU_DBG("clk_set_rate %s to %ld failed with %d\n",
 				npu_dev->core_clks[i].clk_name,
 				pwrlevel->clk_freq[i], ret);
-			break;
+			pwr->clocks_unknown = true;
+			return ret;
 		}
 	}
 
 	if (!ret) {
 		ret = npu_host_notify_fw_pwr_state(npu_dev,
 			pwr_level_to_set, true);
-		if (ret)
+		if (ret) {
 			NPU_WARN("notify fw new power level [%d] failed\n",
 				pwr_level_to_set);
-
-		ret = 0;
+			pwr->clocks_unknown = true;
+			return ret;
+		}
 	}
 
 	if ((pwr_level_to_cdsprm < pwr->active_pwrlevel) && notify_cxlimit) {
@@ -787,6 +792,7 @@ int npu_set_power_level(struct npu_device *npu_dev, bool notify_cxlimit)
 	}
 
 	pwr->active_pwrlevel = pwr_level_to_set;
+	pwr->clocks_unknown = false;
 	return ret;
 }
 
@@ -815,14 +821,19 @@ static void npu_suspend_devbw(struct npu_device *npu_dev)
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 	int ret, i;
 
-	if (pwr->bwmon_enabled && (pwr->devbw_num > 0)) {
+	if (pwr->devbw_num > 0) {
 		for (i = 0; i < pwr->devbw_num; i++) {
+			if (pwr->devbw_suspended & BIT(i))
+				continue;
 			ret = devfreq_suspend_devbw(pwr->devbw[i]);
 			if (ret)
 				NPU_ERR("devfreq_suspend_devbw failed rc:%d\n",
 					ret);
+			else
+				pwr->devbw_suspended |= BIT(i);
 		}
-		pwr->bwmon_enabled = 0;
+		pwr->bwmon_enabled =
+			pwr->devbw_suspended != BIT(pwr->devbw_num) - 1;
 	}
 }
 
@@ -831,14 +842,18 @@ static void npu_resume_devbw(struct npu_device *npu_dev)
 	struct npu_pwrctrl *pwr = &npu_dev->pwrctrl;
 	int ret, i;
 
-	if (!pwr->bwmon_enabled && (pwr->devbw_num > 0)) {
+	if (pwr->devbw_num > 0) {
 		for (i = 0; i < pwr->devbw_num; i++) {
+			if (!(pwr->devbw_suspended & BIT(i)))
+				continue;
 			ret = devfreq_resume_devbw(pwr->devbw[i]);
 			if (ret)
 				NPU_ERR("devfreq_resume_devbw failed rc:%d\n",
 					ret);
+			else
+				pwr->devbw_suspended &= ~BIT(i);
 		}
-		pwr->bwmon_enabled = 1;
+		pwr->bwmon_enabled = !pwr->devbw_suspended;
 	}
 }
 
@@ -946,12 +961,18 @@ static int npu_enable_clocks(struct npu_device *npu_dev, bool post_pil)
 
 		rc = clk_set_rate(core_clks[i].clk,
 			pwrlevel->clk_freq[i]);
-		/* not fatal error, keep using previous clk rate */
 		if (rc) {
 			NPU_ERR("clk_set_rate %s to %ld failed\n",
 				core_clks[i].clk_name,
 				pwrlevel->clk_freq[i]);
-			rc = 0;
+			clk_disable_unprepare(core_clks[i].clk);
+			if (core_clks[i].reset) {
+				cleanup_rc = reset_control_assert(core_clks[i].reset);
+				if (cleanup_rc)
+					NPU_WARN("restore clock reset failed: %d\n",
+						 cleanup_rc);
+			}
+			break;
 		}
 	}
 
@@ -2302,6 +2323,10 @@ static int npu_ipcc_bridge_mbox_send_data(struct mbox_chan *chan, void *data)
 		ipcc_mbox_chan->client_id, ipcc_mbox_chan->signal_id);
 
 	spin_lock_irqsave(&host_ctx->bridge_mbox_lock, flags);
+	if (READ_ONCE(host_ctx->dev_shuttingdown) || !host_ctx->wq) {
+		spin_unlock_irqrestore(&host_ctx->bridge_mbox_lock, flags);
+		return -ESHUTDOWN;
+	}
 	ipcc_mbox_chan->npu_mbox->send_data_pending = true;
 	queue_work(host_ctx->wq, &host_ctx->bridge_mbox_work);
 	spin_unlock_irqrestore(&host_ctx->bridge_mbox_lock, flags);
@@ -2446,7 +2471,10 @@ static int npu_setup_ipcc_bridge_mbox(struct npu_device *npu_dev)
 	mbox->txdone_irq = false;
 	mbox->txdone_poll = false;
 
-	return mbox_controller_register(mbox);
+	i = mbox_controller_register(mbox);
+	if (!i)
+		npu_dev->mbox_controller_registered = true;
+	return i;
 }
 
 static int npu_mbox_init(struct npu_device *npu_dev)
@@ -2502,7 +2530,10 @@ static void npu_mbox_deinit(struct npu_device *npu_dev)
 {
 	int i;
 
-	mbox_controller_unregister(&npu_dev->mbox_bridge_data.mbox);
+	if (npu_dev->mbox_controller_registered) {
+		mbox_controller_unregister(&npu_dev->mbox_bridge_data.mbox);
+		npu_dev->mbox_controller_registered = false;
+	}
 
 	for (i = 0; i < NPU_MAX_MBOX_NUM; i++) {
 		if (!npu_dev->mbox[i].chan)
@@ -2541,6 +2572,7 @@ static int npu_hw_info_init(struct npu_device *npu_dev)
 static int npu_probe(struct platform_device *pdev)
 {
 	int rc = 0;
+	bool host_initialized = false, mbox_initialized = false;
 	struct resource *res = 0;
 	struct npu_device *npu_dev = 0;
 	struct thermal_cooling_device *tcdev = 0;
@@ -2682,11 +2714,12 @@ static int npu_probe(struct platform_device *pdev)
 		goto error_get_dev_num;
 	}
 
-	rc = npu_hw_info_init(npu_dev);
+	/* Clock rates must be parsed before the first powered register read. */
+	rc = npu_pwrctrl_init(npu_dev);
 	if (rc)
 		goto error_get_dev_num;
 
-	rc = npu_pwrctrl_init(npu_dev);
+	rc = npu_hw_info_init(npu_dev);
 	if (rc)
 		goto error_get_dev_num;
 
@@ -2698,6 +2731,12 @@ static int npu_probe(struct platform_device *pdev)
 	if (rc)
 		goto error_get_dev_num;
 
+	/* Initialize callback state before publishing mailbox or user interfaces. */
+	rc = npu_host_init(npu_dev);
+	if (rc)
+		goto error_get_dev_num;
+	host_initialized = true;
+	mbox_initialized = true;
 	rc = npu_mbox_init(npu_dev);
 	if (rc)
 		goto error_get_dev_num;
@@ -2742,12 +2781,6 @@ static int npu_probe(struct platform_device *pdev)
 
 	npu_debugfs_init(npu_dev);
 
-	rc = npu_host_init(npu_dev);
-	if (rc) {
-		NPU_ERR("unable to init host\n");
-		goto error_driver_init;
-	}
-
 	if (IS_ENABLED(CONFIG_THERMAL)) {
 		tcdev = thermal_of_cooling_device_register(pdev->dev.of_node,
 							  "npu", npu_dev,
@@ -2774,6 +2807,7 @@ error_driver_init:
 	if (npu_dev->tcdev)
 		thermal_cooling_device_unregister(npu_dev->tcdev);
 	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
+	npu_debugfs_deinit(npu_dev);
 error_res_init:
 	cdev_del(&npu_dev->cdev);
 error_cdev_add:
@@ -2782,8 +2816,11 @@ error_class_device_create:
 	class_destroy(npu_dev->class);
 error_class_create:
 	unregister_chrdev_region(npu_dev->dev_num, 1);
-	npu_mbox_deinit(npu_dev);
 error_get_dev_num:
+	if (host_initialized)
+		npu_host_deinit(npu_dev);
+	if (mbox_initialized)
+		npu_mbox_deinit(npu_dev);
 	if (npu_dev->bwctrl.bus_client) {
 		msm_bus_scale_unregister_client(npu_dev->bwctrl.bus_client);
 		npu_dev->bwctrl.bus_client = 0;
@@ -2798,13 +2835,14 @@ static int npu_remove(struct platform_device *pdev)
 	int i;
 
 	npu_dev = platform_get_drvdata(pdev);
-	npu_host_deinit(npu_dev);
+	g_npu_dev = NULL;
 	npu_debugfs_deinit(npu_dev);
 	npu_cdsprm_cxlimit_deinit(npu_dev);
 	if (npu_dev->tcdev)
 		thermal_cooling_device_unregister(npu_dev->tcdev);
 	sysfs_remove_group(&npu_dev->device->kobj, &npu_fs_attr_group);
 	cdev_del(&npu_dev->cdev);
+	npu_host_deinit(npu_dev);
 	device_destroy(npu_dev->class, npu_dev->dev_num);
 	class_destroy(npu_dev->class);
 	unregister_chrdev_region(npu_dev->dev_num, 1);
