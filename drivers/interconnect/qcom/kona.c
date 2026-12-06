@@ -746,6 +746,11 @@ struct kona_icc_client_vote {
 	bool valid;
 };
 
+struct kona_icc_policy_state {
+	unsigned long deadline;
+	bool pending;
+};
+
 static int kona_icc_commit_ipa_bcms(
 		struct kona_icc_provider *qp,
 		const struct kona_ipa_shadow_row *row);
@@ -1519,6 +1524,10 @@ struct kona_icc_provider {
 	unsigned long resume_jiffies;
 	u8 resume_phase;
 	struct delayed_work retry_work;
+	/* Policy expiry is separate from replay of an accepted transport vote. */
+	struct delayed_work policy_work;
+	struct kona_icc_policy_state *policy;
+	atomic_t policy_refresh_all;
 	struct delayed_work resume_floor_work;
 	unsigned long resume_floor_deadline;
 	struct delayed_work cpu_downvote_work;
@@ -1592,6 +1601,7 @@ static void kona_icc_stop_work(struct kona_icc_provider *qp)
 
 static void kona_icc_drain_work(struct kona_icc_provider *qp)
 {
+	cancel_delayed_work_sync(&qp->policy_work);
 	cancel_delayed_work_sync(&qp->resume_floor_work);
 	cancel_delayed_work_sync(&qp->cpu_downvote_work);
 	cancel_delayed_work_sync(&qp->cpu_afm_work);
@@ -1701,6 +1711,7 @@ static void kona_icc_mark_dirty(struct kona_icc_provider *qp,
 static void kona_icc_packed_force_generation(struct kona_icc_provider *qp);
 static void kona_icc_queue_replay(struct kona_icc_provider *qp,
 				 unsigned int delay_ms, const char *why);
+static void kona_icc_policy_schedule(struct kona_icc_provider *qp);
 
 /*
  * Keep the Stage-4 packed CPU model available for diagnostics/runtime A/B,
@@ -3544,8 +3555,11 @@ kona_icc_calculate_floor(struct kona_icc_provider *qp,
 			*ab = req_ab;
 			*ib = req_ib;
 		} else {
-			*ab = mul_u64_u32_div(*ab, sleep_floor_percent, 100);
-			*ib = mul_u64_u32_div(*ib, sleep_floor_percent, 100);
+			/* Decay synthetic floors, never the consumer's demand. */
+			*ab = max(req_ab,
+				  mul_u64_u32_div(*ab, sleep_floor_percent, 100));
+			*ib = max(req_ib,
+				  mul_u64_u32_div(*ib, sleep_floor_percent, 100));
 		}
 	}
 
@@ -4270,6 +4284,15 @@ static struct icc_path *kona_icc_xlate(struct icc_provider *provider,
 	desc = kona_find_desc(qp, spec->args[0], &index);
 	if (!desc)
 		return ERR_PTR(-EINVAL);
+
+	/*
+	 * These endpoints have no validated physical ICC backend. Successful
+	 * acquisition makes NPU/devbw disable their native msm_bus clients,
+	 * while safe-mode aggregation deliberately excludes their votes.
+	 * Retain the native owner until a complete physical handoff exists.
+	 */
+	if (kona_npu_audit_desc(desc->id))
+		return ERR_PTR(-ENODEV);
 
 	/*
 	 * Stage IPA handoff:
@@ -8361,7 +8384,7 @@ static bool kona_icc_replay_req_votes(struct kona_icc_provider *qp)
 		ret = kona_icc_send_node_votes(qp, i, ab, ib, &retry, NULL);
 		if (ret == 0) {
 			kona_icc_clear_dirty(qp, i);
-		} else if (retry) {
+		} else if (ret == -EAGAIN || retry) {
 			need_retry = true;
 		} else {
 			/*
@@ -8407,19 +8430,18 @@ static bool kona_icc_replay_req_votes_role(struct kona_icc_provider *qp,
 
 		/*
 		 * Display ownership remains with SDE/Display-RSC. Never synthesize
-		 * a Kona replay vote for unset or 0/0 display requests.
+		 * a Kona replay vote for unset or 0/0 display requests. Other
+		 * clients must replay 0/0 to withdraw a pre-suspend bus vote.
 		 */
-		if (req_unset || req_zero) {
+		if (req_unset || (role == KONA_ROLE_DISPLAY && req_zero)) {
 			kona_icc_clear_dirty(qp, i);
 			continue;
 		}
 
-		ab = req_ab;
-		ib = req_ib;
-
-		if (!ab && !ib) {
-			kona_icc_clear_dirty(qp, i);
-			continue;
+		/* Keep non-display replay identical to the accepted effective vote. */
+		if (role == KONA_ROLE_DISPLAY) {
+			ab = req_ab;
+			ib = req_ib;
 		}
 
 		ret = kona_icc_send_node_votes(qp, i, ab, ib, &retry, NULL);
@@ -8510,6 +8532,9 @@ static bool kona_icc_replay_req_votes_phased(struct kona_icc_provider *qp)
 		need_retry |= kona_icc_replay_req_votes_role(qp, KONA_ROLE_GPU, false);
 		need_retry |= kona_icc_replay_req_votes_role(qp, KONA_ROLE_GMU, false);
 		qp->resume_phase = 3; /* done */
+		/* Earlier phases may still have pending CPU or other bus votes. */
+		need_retry |= kona_icc_snapshot_dirty(qp);
+		kona_icc_policy_schedule(qp);
 		return need_retry;
 	default:
 		break;
@@ -8718,10 +8743,141 @@ static void kona_icc_validate_vote(struct kona_icc_provider *qp,
 			(unsigned long long)qp->invalid_vote_count);
 }
 
-static int __kona_icc_set(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+static bool kona_icc_policy_managed(struct kona_icc_provider *qp,
+				    unsigned int index)
 {
-	struct kona_icc_provider *qp;
-	struct kona_icc_client_vote *client;
+#ifdef CONFIG_INTERCONNECT_QCOM_KONA_PERF_FLOOR
+	return KONA_CPU_MSM_BUS_OWNER && qp->policy && kona_icc_stage >= 4 &&
+		kona_icc_is_cpu_memory_path(&qp->nodes[index]);
+#else
+	return false;
+#endif
+}
+
+/* vote_lock protects each deadline; pending makes jiffies == 0 unambiguous. */
+static void kona_icc_policy_at(struct kona_icc_provider *qp, unsigned int index,
+			       unsigned long deadline)
+{
+	struct kona_icc_policy_state *state = &qp->policy[index];
+
+	if (!state->pending || time_before(deadline, state->deadline))
+		state->deadline = deadline;
+	state->pending = true;
+}
+
+static void kona_icc_policy_schedule(struct kona_icc_provider *qp)
+{
+	unsigned long flags, delay = MAX_JIFFY_OFFSET;
+	unsigned long now = jiffies;
+	unsigned int i;
+	bool pending = false;
+
+	if (!qp->policy || !kona_icc_can_program(qp, NULL) ||
+	    qp->resume_phase < 3)
+		return;
+
+	for (i = 0; i < qp->num_nodes; i++) {
+		unsigned long deadline;
+
+		if (!qp->policy[i].pending)
+			continue;
+		deadline = qp->policy[i].deadline;
+		delay = min(delay, time_after_eq(now, deadline) ?
+			    0UL : deadline - now);
+		pending = true;
+	}
+
+	/* Do not let a later deadline postpone a concurrent display notification. */
+	spin_lock_irqsave(&qp->work_lock, flags);
+	if (atomic_read(&qp->policy_refresh_all)) {
+		delay = 0;
+		pending = true;
+	}
+	if (pending && !qp->shutting_down &&
+	    !READ_ONCE(qp->system_suspended) &&
+	    !atomic_read(&qp->votes_paused) && qp->resume_phase >= 3)
+		mod_delayed_work(system_wq, &qp->policy_work, delay);
+	else if (!pending)
+		cancel_delayed_work(&qp->policy_work);
+	spin_unlock_irqrestore(&qp->work_lock, flags);
+}
+
+static void kona_icc_policy_notify(struct kona_icc_provider *qp)
+{
+	unsigned long flags;
+
+	if (!qp->policy)
+		return;
+	spin_lock_irqsave(&qp->work_lock, flags);
+	if (!qp->shutting_down) {
+		atomic_set(&qp->policy_refresh_all, 1);
+		/* Resume will schedule the saved notification after reopening votes. */
+		if (!READ_ONCE(qp->system_suspended) &&
+		    !atomic_read(&qp->votes_paused) &&
+		    READ_ONCE(qp->resume_phase) >= 3)
+			mod_delayed_work(system_wq, &qp->policy_work, 0);
+	}
+	spin_unlock_irqrestore(&qp->work_lock, flags);
+}
+
+static void kona_icc_policy_plan(struct kona_icc_provider *qp,
+				 unsigned int index, bool settle, u64 ab, u64 ib)
+{
+	if (!kona_icc_policy_managed(qp, index))
+		return;
+
+#ifdef CONFIG_INTERCONNECT_QCOM_KONA_PERF_FLOOR
+	{
+		struct kona_icc_policy_state previous = qp->policy[index];
+		unsigned long now = jiffies;
+		unsigned long off = READ_ONCE(qp->display_off_jiffies);
+		unsigned long deadline;
+
+		qp->policy[index].pending = false;
+		if (READ_ONCE(qp->system_suspended))
+			return;
+		if (settle) {
+			/*
+			 * Preserve the first smoothed update, then settle once.
+			 * Further downvotes must not extend an existing deadline.
+			 */
+			kona_icc_policy_at(qp, index,
+					   now + msecs_to_jiffies(KONA_RETRY_DELAY_MS));
+			if (previous.pending)
+				kona_icc_policy_at(qp, index, previous.deadline);
+		}
+		if ((ab || ib) && READ_ONCE(qp->display_hints_available) &&
+		    off && kona_sleep_floor_decay_enable &&
+		    kona_sleep_floor_decay_delay_ms) {
+			deadline = off +
+				msecs_to_jiffies(kona_sleep_floor_decay_delay_ms);
+			if (time_before(now, deadline))
+				kona_icc_policy_at(qp, index, deadline);
+		}
+		if (!ab && !ib && kona_cpu_keepalive_enable &&
+		    kona_keepalive_decay_enable && kona_keepalive_decay_window_ms &&
+		    qp->last_active_jiffies[index]) {
+			deadline = qp->last_active_jiffies[index] +
+				msecs_to_jiffies(kona_keepalive_decay_window_ms);
+			if (time_before(now, deadline))
+				kona_icc_policy_at(qp, index, deadline);
+		}
+		if ((ab || ib) && kona_cpu_prime_oc_mem_pinning_enable &&
+		    max(ab, ib) < kona_cpu_prime_oc_pin_threshold_kb &&
+		    qp->cpu_prime_oc_last_jiffies && kona_cpu_prime_oc_pin_hold_ms) {
+			deadline = qp->cpu_prime_oc_last_jiffies +
+				msecs_to_jiffies(kona_cpu_prime_oc_pin_hold_ms);
+			if (time_before(now, deadline))
+				kona_icc_policy_at(qp, index, deadline);
+		}
+	}
+#endif
+}
+
+/* Rebuild one node without creating a client or changing accepted raw intent. */
+static int kona_icc_update_node(struct kona_icc_provider *qp,
+				unsigned int index, bool policy_refresh)
+{
 	const struct kona_icc_node_desc *desc;
 	u64 prev_req_ab = U64_MAX, prev_req_ib = U64_MAX;
 	u64 prev_eff_ab = U64_MAX, prev_eff_ib = U64_MAX;
@@ -8729,32 +8885,11 @@ static int __kona_icc_set(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	u64 raw_ib;
 	u64 ab;
 	u64 ib;
-	unsigned int index;
 	u32 aggregate_tag;
-
-	if (IS_ERR_OR_NULL(path) || !path->provider)
-		return -EINVAL;
-
-	qp = dev_get_drvdata(path->provider->dev);
-	if (!qp)
-		return -EINVAL;
-
-	client = path->data;
-	if (!client || client->qp != qp)
-		return -EINVAL;
-
-	index = client->index;
-	if (index >= qp->num_nodes)
-		return -EINVAL;
-
-	/*
-	 * vote_lock is held by kona_icc_set(). Update this caller first, then
-	 * rebuild the full logical-node requirement before applying policy.
-	 */
-	client->avg_bw = (u64)avg_bw;
-	client->peak_bw = (u64)peak_bw;
-	client->tag = path->tag;
-	client->valid = true;
+	bool settle = false;
+#ifdef CONFIG_INTERCONNECT_QCOM_KONA_PERF_FLOOR
+	u64 policy_ab, policy_ib;
+#endif
 
 	kona_icc_aggregate_node_clients(qp, index,
 					&raw_ab, &raw_ib,
@@ -8767,9 +8902,9 @@ static int __kona_icc_set(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	ib = raw_ib;
 
 	desc = &qp->nodes[index];
-	if (kona_icc_is_cpu_memory_path(desc))
+	if (!policy_refresh && kona_icc_is_cpu_memory_path(desc))
 		qp->packed_cpu_client_update_count++;
-	KONA_VOTE_TRACE(qp, desc, "callback-entry", avg_bw, peak_bw);
+	KONA_VOTE_TRACE(qp, desc, "callback-entry", raw_ab, raw_ib);
 	KONA_VOTE_TRACE(qp, desc, "after-initialization", ab, ib);
 
 	/*
@@ -8780,7 +8915,8 @@ static int __kona_icc_set(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	if (kona_vote_debug && kona_icc_is_cpu_memory_path(desc))
 		dev_info(qp->provider.dev,
 			 "kona-vote: id=%u raw=%u/%u initial=%llu/%llu base=%llu/%llu\n",
-			 desc->id, avg_bw, peak_bw, (unsigned long long)raw_ab,
+			 desc->id, (unsigned int)raw_ab, (unsigned int)raw_ib,
+			 (unsigned long long)raw_ab,
 			 (unsigned long long)raw_ib, (unsigned long long)ab,
 			 (unsigned long long)ib);
 
@@ -8804,9 +8940,12 @@ static int __kona_icc_set(struct icc_path *path, u32 avg_bw, u32 peak_bw)
 	}
 	KONA_VOTE_TRACE(qp, desc, "after-floor", ab, ib);
 	KONA_VOTE_TRACE(qp, desc, "before-hysteresis", ab, ib);
+	policy_ab = ab;
+	policy_ib = ib;
 	if ((ab || ib) && kona_perf_floor_enable && kona_icc_stage >= 4 &&
-	    !kona_icc_is_policy_suppressed_path(desc))
+	    !kona_icc_is_policy_suppressed_path(desc) && !policy_refresh)
 		kona_icc_apply_hysteresis(qp, desc, index, &ab, &ib);
+	settle = ab > policy_ab || ib > policy_ib;
 	KONA_VOTE_TRACE(qp, desc, "after-hysteresis", ab, ib);
 
 	/*
@@ -8835,7 +8974,7 @@ skip_perf_floor:
 	if (desc->role == KONA_ROLE_CPU ||
 	    desc->role == KONA_ROLE_CPU_PRIME)
 		pr_info("kona-icc: %s avg=%uKB/s peak=%uKB/s -> ab=%lluKB/s ib=%lluKB/s prev ab/ib=%llu/%llu\n",
-			desc->name, avg_bw, peak_bw,
+			desc->name, (unsigned int)raw_ab, (unsigned int)raw_ib,
 			(unsigned long long)ab, (unsigned long long)ib,
 			(unsigned long long)(qp->last_ab ? qp->last_ab[index] : 0),
 			(unsigned long long)(qp->last_ib ? qp->last_ib[index] : 0));
@@ -8902,14 +9041,18 @@ skip_perf_floor:
 	if (prev_req_ab != raw_ab || prev_req_ib != raw_ib ||
 	    prev_eff_ab != ab || prev_eff_ib != ib)
 		kona_icc_mark_dirty(qp, index);
-	if (qp->last_active_jiffies && (raw_ab || raw_ib))
+	if (!policy_refresh && qp->last_active_jiffies && (raw_ab || raw_ib))
 		qp->last_active_jiffies[index] = jiffies;
+	kona_icc_policy_plan(qp, index, settle, raw_ab, raw_ib);
+	if (!policy_refresh)
+		kona_icc_policy_schedule(qp);
 
 	/*
 	 * Maintain the modern BCM-centric view and, when enabled, commit the RAW
 	 * CPU fabric candidate through the modern RPMh voter.
 	 */
-	kona_icc_refresh_bcm_shadow(qp);
+	if (!policy_refresh)
+		kona_icc_refresh_bcm_shadow(qp);
 
 	/*
 	 * Stage 12 ownership handoff.
@@ -9093,6 +9236,68 @@ skip_perf_floor:
 	}
 
 	return 0;
+}
+
+static int __kona_icc_set(struct icc_path *path, u32 avg_bw, u32 peak_bw)
+{
+	struct kona_icc_provider *qp;
+	struct kona_icc_client_vote *client;
+
+	if (IS_ERR_OR_NULL(path) || !path->provider)
+		return -EINVAL;
+	qp = dev_get_drvdata(path->provider->dev);
+	if (!qp)
+		return -EINVAL;
+	client = path->data;
+	if (!client || client->qp != qp || client->index >= qp->num_nodes)
+		return -EINVAL;
+
+	/* Caller holds vote_lock; policy refresh never mutates these fields. */
+	client->avg_bw = avg_bw;
+	client->peak_bw = peak_bw;
+	client->tag = path->tag;
+	client->valid = true;
+	return kona_icc_update_node(qp, client->index, false);
+}
+
+static void kona_icc_policy_workfn(struct work_struct *work)
+{
+	struct kona_icc_provider *qp =
+		container_of(to_delayed_work(work), struct kona_icc_provider,
+			     policy_work);
+	unsigned long now;
+	unsigned int i;
+	bool refresh_all;
+
+	mutex_lock(&qp->vote_lock);
+	if (!kona_icc_can_program(qp, NULL) || qp->resume_phase < 3)
+		goto unlock;
+
+	refresh_all = atomic_xchg(&qp->policy_refresh_all, 0);
+	now = jiffies;
+	for (i = 0; i < qp->num_nodes; i++) {
+		int ret;
+
+		if (!kona_icc_policy_managed(qp, i))
+			continue;
+		if (!refresh_all && (!qp->policy[i].pending ||
+				     time_before(now, qp->policy[i].deadline)))
+			continue;
+		qp->policy[i].pending = false;
+		if (qp->req_ab[i] == U64_MAX || qp->req_ib[i] == U64_MAX)
+			continue;
+
+		ret = kona_icc_update_node(qp, i, true);
+		if (ret) {
+			/* Accepted raw clients stay intact; retry the new effective vote. */
+			kona_icc_mark_dirty(qp, i);
+			kona_icc_queue_replay(qp, KONA_RETRY_DELAY_MS,
+					      "policy-refresh");
+		}
+	}
+	kona_icc_policy_schedule(qp);
+unlock:
+	mutex_unlock(&qp->vote_lock);
 }
 
 static int kona_icc_set(struct icc_path *path, u32 avg_bw, u32 peak_bw)
@@ -10298,15 +10503,16 @@ static int kona_icc_display_notifier_cb(struct notifier_block *nb,
 
 	switch (*blank) {
 	case MSM_DRM_BLANK_UNBLANK:
-		WRITE_ONCE(qp->display_off_jiffies, 0);
+		if (xchg(&qp->display_off_jiffies, 0UL))
+			kona_icc_policy_notify(qp);
 		break;
 	case MSM_DRM_BLANK_POWERDOWN:
 		/*
 		 * Early and normal blank notifications can both arrive.
 		 * Preserve the first timestamp until unblank.
 		 */
-		cmpxchg(&qp->display_off_jiffies, 0UL,
-			jiffies ?: 1UL);
+		if (!cmpxchg(&qp->display_off_jiffies, 0UL, jiffies ?: 1UL))
+			kona_icc_policy_notify(qp);
 		break;
 	default:
 		break;
@@ -10361,6 +10567,7 @@ static int kona_icc_suspend(struct device *dev)
 
 	WRITE_ONCE(qp->system_suspended, true);
 	/* Drain replay producers before retry cancellation. */
+	cancel_delayed_work_sync(&qp->policy_work);
 	cancel_delayed_work_sync(&qp->resume_floor_work);
 	cancel_delayed_work_sync(&qp->cpu_downvote_work);
 	cancel_delayed_work_sync(&qp->cpu_afm_work);
@@ -10412,9 +10619,11 @@ static int kona_icc_resume(struct device *dev)
 	 * votes_paused=0 while last_* still describes the pre-suspend hardware
 	 * state or resume_phase still selects the steady-state replay path.
 	 */
-	WRITE_ONCE(qp->system_suspended, false);
-
 	mutex_lock(&qp->vote_lock);
+
+	/* Suspend may abort before suspend_noirq() has paused voting. */
+	atomic_set(&qp->votes_paused, 1);
+	WRITE_ONCE(qp->system_suspended, false);
 
 	qp->resume_floor_deadline = jiffies +
 		msecs_to_jiffies(KONA_RESUME_CPU_FLOOR_MS);
@@ -10434,13 +10643,14 @@ static int kona_icc_resume(struct device *dev)
 	 */
 	qp->resume_jiffies = jiffies;
 	qp->resume_phase = 0;
-
-	mutex_unlock(&qp->vote_lock);
+	/* Recalculate current policy after the existing phased replay completes. */
+	atomic_set(&qp->policy_refresh_all, 1);
 
 	/*
 	 * Everything required for safe ACTIVE_ONLY programming is now visible.
 	 */
 	atomic_set(&qp->votes_paused, 0);
+	mutex_unlock(&qp->vote_lock);
 
 	if (kona_resume_debug)
 		dev_info(dev, "kona-icc: votes unpaused (resume)\n");
@@ -10604,6 +10814,11 @@ static int kona_icc_probe(struct platform_device *pdev)
 	if (!qp->eff_ib)
 		return -ENOMEM;
 
+	qp->policy = devm_kcalloc(&pdev->dev, qp->num_nodes,
+				  sizeof(*qp->policy), GFP_KERNEL);
+	if (!qp->policy)
+		return -ENOMEM;
+
 	qp->cpu_bus_clients = devm_kcalloc(&pdev->dev, qp->num_nodes,
 					   sizeof(*qp->cpu_bus_clients),
 					   GFP_KERNEL);
@@ -10635,6 +10850,8 @@ static int kona_icc_probe(struct platform_device *pdev)
 
 
 	INIT_DELAYED_WORK(&qp->retry_work, kona_icc_retry_workfn);
+	INIT_DELAYED_WORK(&qp->policy_work, kona_icc_policy_workfn);
+	atomic_set(&qp->policy_refresh_all, 0);
 	INIT_DELAYED_WORK(&qp->resume_floor_work,
 			  kona_icc_resume_floor_workfn);
 	INIT_DELAYED_WORK(&qp->cpu_downvote_work,
@@ -10775,6 +10992,7 @@ static int kona_icc_probe(struct platform_device *pdev)
 	} else {
 		qp->display_nb_registered = true;
 		WRITE_ONCE(qp->display_hints_available, true);
+		kona_icc_policy_notify(qp);
 	}
 
 #ifdef CONFIG_INTERCONNECT_QCOM_KONA_PERF_FLOOR
