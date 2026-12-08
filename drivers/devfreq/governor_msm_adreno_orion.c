@@ -14,7 +14,6 @@
 #include <linux/mm.h>
 #include <linux/msm_adreno_devfreq.h>
 #include <asm/cacheflush.h>
-#include <drm/drm_refresh_rate.h>
 #include <soc/qcom/scm.h>
 #include <soc/qcom/qtee_shmbridge.h>
 #include <linux/of_platform.h>
@@ -66,6 +65,10 @@ static void do_partner_resume_event(struct work_struct *work);
 
 static struct workqueue_struct *workqueue;
 
+/* A new frame is not a new burst; only rearm after a real submission gap. */
+#define ORION_SUBMIT_IDLE_MS	64
+static u64 orion_last_submit_ns;
+
 static inline u32 tz_sample_floor(struct devfreq_msm_adreno_tz_data *priv)
 {
 	return priv->tz_sample_floor ?: FLOOR;
@@ -95,8 +98,13 @@ static void tz_mark_submit_boost(struct devfreq_msm_adreno_tz_data *priv)
 {
 	u64 now = ktime_get_ns();
 	u64 interval = (u64)tz_submit_boost_ms(priv) * NSEC_PER_MSEC;
+	u64 idle_interval = max_t(u64, interval,
+			(u64)ORION_SUBMIT_IDLE_MS * NSEC_PER_MSEC);
+	bool new_burst = !orion_last_submit_ns ||
+			now - orion_last_submit_ns >= idle_interval;
 
-	if (now - priv->last_submit_boost_ns < interval)
+	orion_last_submit_ns = now;
+	if (!new_burst || now - priv->last_submit_boost_ns < interval)
 		return;
 
 	priv->last_submit_boost_ns = now;
@@ -121,9 +129,9 @@ static int tz_apply_submit_boost(struct devfreq_msm_adreno_tz_data *priv,
 
 /*
  * Orion combines the firmware recommendation with a local, continuously
- * adapting controller.  Firmware remains the authority for platform-specific
- * power constraints; the local controller only supplies latency protection
- * and conservative downscale hysteresis from the same accounting samples.
+ * adapting controller. Measured work determines the sustained OPP; firmware
+ * hints protect latency when demand rises. KGSL remains responsible for
+ * enforcing the platform's thermal and user frequency constraints.
  *
  * Pwrlevel zero is the fastest OPP in KGSL's frequency table.  Keeping the
  * controller in pwrlevel space, rather than assuming evenly spaced clocks,
@@ -137,8 +145,11 @@ static int tz_apply_submit_boost(struct devfreq_msm_adreno_tz_data *priv,
 #define ORION_EWMA_WEIGHT		4
 
 struct orion_controller {
+	u64 work_ewma;
+	u64 previous_work;
 	u32 load_ewma;
 	u32 previous_load;
+	u32 demand;
 	u32 up_threshold;
 	u32 down_threshold;
 	u32 boost_threshold;
@@ -163,12 +174,20 @@ static struct orion_controller orion = {
 
 static void orion_reset_controller(void)
 {
-	memset(&orion, 0, sizeof(orion));
-	orion.up_threshold = ORION_DEFAULT_UP_THRESHOLD;
-	orion.down_threshold = ORION_DEFAULT_DOWN_THRESHOLD;
-	orion.boost_threshold = ORION_DEFAULT_BOOST_THRESHOLD;
-	orion.down_samples = ORION_DEFAULT_DOWN_SAMPLES;
-	orion.boost_samples = ORION_DEFAULT_BOOST_SAMPLES;
+	/* Reset accounting, not app-selected policy, across suspend/restart. */
+	orion.work_ewma = 0;
+	orion.previous_work = 0;
+	orion.load_ewma = 0;
+	orion.previous_load = 0;
+	orion.demand = 0;
+	orion.low_load_samples = 0;
+	orion.boost_hold = 0;
+	orion.last_level = 0;
+	orion.tz_level = 0;
+	orion.target_level = 0;
+	orion.last_context_count = 0;
+	orion.initialized = false;
+	orion_last_submit_ns = 0;
 }
 
 static u32 orion_percent(u64 busy, u64 total)
@@ -208,64 +227,84 @@ static int orion_refine_target(struct devfreq *devfreq, int current_level,
 		u64 busy, u64 total, int context_count)
 {
 	u32 load = orion_percent(busy, total);
+	u32 up_threshold = max_t(u32, 1, READ_ONCE(orion.up_threshold));
+	u32 down_threshold = READ_ONCE(orion.down_threshold);
+	u32 down_samples = READ_ONCE(orion.down_samples);
+	unsigned long current_freq =
+		devfreq->profile->freq_table[current_level];
+	u64 work = (u64)current_freq * load;
 	u32 demand, trend;
 	int adaptive_level;
-	int target = tz_level;
+	int target;
 	int max_level = devfreq->profile->max_state - 1;
 
 	if (!orion.initialized) {
+		orion.work_ewma = work;
+		orion.previous_work = work;
 		orion.load_ewma = load;
 		orion.previous_load = load;
 		orion.last_level = tz_level;
 		orion.initialized = true;
 	} else {
+		orion.work_ewma = (orion.work_ewma *
+			(ORION_EWMA_WEIGHT - 1) + work) / ORION_EWMA_WEIGHT;
 		orion.load_ewma = (orion.load_ewma * (ORION_EWMA_WEIGHT - 1) +
 				  load) / ORION_EWMA_WEIGHT;
 	}
 
-	/* A rising queue is a meaningful latency signal even before it is busy. */
-	trend = load > orion.previous_load ? load - orion.previous_load : 0;
-	demand = max(load, orion.load_ewma);
+	/*
+	 * Smooth clock-normalized work, not utilization from different OPPs.
+	 * A utilization rise caused by lowering the clock is not a new burst.
+	 * Active contexts are clients, not a measurement of queued GPU work.
+	 */
+	trend = work > orion.previous_work ?
+		min_t(u64, 100, div64_u64(work - orion.previous_work,
+					max(current_freq, 1UL))) : 0;
+	demand = min_t(u64, 100,
+		div64_u64(max(work, orion.work_ewma),
+			  max(current_freq, 1UL)));
 	if (trend >= 12)
 		demand = min(100U, demand + trend / 2);
-	if (context_count > orion.last_context_count)
-		demand = min(100U, demand + 8);
-	if (context_count >= 4)
-		demand = min(100U, demand + 5);
 
 	adaptive_level = orion_demand_level(devfreq, current_level, demand);
-	if (demand >= orion.up_threshold)
-		target = min(target, adaptive_level);
+	target = adaptive_level;
 
-	/* Saturation and queue growth acquire a short boost lease immediately. */
-	if (load >= orion.boost_threshold || trend >= 20 || context_count >= 8) {
-		orion.boost_hold = orion.boost_samples;
-		target = min(target, adaptive_level);
-	} else if (orion.boost_hold) {
+	/* Saturation or rising measured work acquires a bounded boost lease. */
+	if (load >= READ_ONCE(orion.boost_threshold) || trend >= 20)
+		orion.boost_hold = READ_ONCE(orion.boost_samples);
+	else if (orion.boost_hold)
 		orion.boost_hold--;
-		target = min(target, current_level);
-	}
+	if (demand >= up_threshold || orion.boost_hold)
+		target = min(target, tz_level);
 
-	/* Qualify every downscale against the actual clock, not a past request. */
-	if (demand <= orion.down_threshold && !orion.boost_hold) {
-		if (orion.low_load_samples < orion.down_samples)
+	/*
+	 * Qualify a downscale whenever a slower OPP can cover sustained work
+	 * with the configured utilization headroom, not only below 38% load.
+	 */
+	if (adaptive_level > current_level && !orion.boost_hold) {
+		if (orion.low_load_samples < down_samples)
 			orion.low_load_samples++;
-		if (orion.low_load_samples >= orion.down_samples)
-			target = max(target, adaptive_level);
 	} else {
 		orion.low_load_samples = 0;
 	}
 
 	if (target > current_level) {
 		if (orion.boost_hold ||
-		    orion.low_load_samples < orion.down_samples)
+		    orion.low_load_samples < down_samples)
 			target = current_level;
-		else
-			target = min(target, current_level + 1);
+		else {
+			/* Very light work can shed two OPPs; normal descent is one. */
+			int steps = demand <= down_threshold ? 2 : 1;
+
+			target = min(target, current_level + steps);
+			orion.low_load_samples = 0;
+		}
 	}
 
 	target = clamp(target, 0, max_level);
 	orion.previous_load = load;
+	orion.previous_work = work;
+	orion.demand = demand;
 	orion.last_context_count = max(context_count, 0);
 	orion.tz_level = tz_level;
 	orion.target_level = target;
@@ -277,7 +316,7 @@ static int orion_refine_target(struct devfreq *devfreq, int current_level,
 static ssize_t orion_##_name##_show(struct device *dev,\
 		struct device_attribute *attr, char *buf)\
 {\
-	return scnprintf(buf, PAGE_SIZE, "%u\n", orion._field);\
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(orion._field));\
 } \
 static ssize_t orion_##_name##_store(struct device *dev,\
 		struct device_attribute *attr, const char *buf, size_t count)\
@@ -289,7 +328,7 @@ static ssize_t orion_##_name##_store(struct device *dev,\
 		return ret;\
 	if (value < (_min) || value > (_max))\
 		return -EINVAL;\
-	orion._field = value;\
+	WRITE_ONCE(orion._field, value);\
 	return count;\
 } \
 static DEVICE_ATTR_RW(orion_##_name)
@@ -304,10 +343,10 @@ static ssize_t orion_state_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	return scnprintf(buf, PAGE_SIZE,
-		"load=%u ewma=%u tz=%u target=%u low=%u hold=%u ctx=%u\n",
+		"load=%u ewma=%u tz=%u target=%u low=%u hold=%u ctx=%u demand=%u\n",
 		orion.previous_load, orion.load_ewma, orion.tz_level,
 		orion.target_level, orion.low_load_samples, orion.boost_hold,
-		orion.last_context_count);
+		orion.last_context_count, orion.demand);
 }
 static DEVICE_ATTR_RO(orion_state);
 
@@ -691,14 +730,10 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 			priv->bin.busy_time > tz_busy_ceiling(priv)) {
 		val = -1 * level;
 	} else {
-		unsigned int refresh_rate = dsi_panel_get_refresh_rate();
-
 		scm_data[0] = level;
 		scm_data[1] = priv->bin.total_time;
-		if (refresh_rate > 60)
-			scm_data[2] = priv->bin.busy_time * refresh_rate / 60;
-		else
-			scm_data[2] = priv->bin.busy_time;
+		/* Busy time already measures work; panel Hz is not GPU demand. */
+		scm_data[2] = priv->bin.busy_time;
 		scm_data[3] = context_count;
 		result = __secure_tz_update_entry3(scm_data, sizeof(scm_data),
 					&val, sizeof(val), priv);
@@ -722,9 +757,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	level = tz_apply_submit_boost(priv, level);
 
 	/*
-	 * TrustZone picks the baseline OPP.  Refine it using short-term load,
-	 * trend and queue pressure so interactive work ramps without waiting for
-	 * a full firmware control cycle, while sustained idle decays smoothly.
+	 * Estimate sustained work locally and use TrustZone's performance hint
+	 * only while measured demand needs latency protection.
 	 */
 	level = orion_refine_target(devfreq, current_level, level,
 				    sample_busy, sample_total, context_count);
@@ -794,6 +828,8 @@ static int tz_start(struct devfreq *devfreq)
 
 	priv = devfreq->data;
 	orion_reset_controller();
+	priv->submit_boost_pending = false;
+	priv->last_submit_boost_ns = 0;
 	priv->nb.notifier_call = tz_notify;
 
 	out = 1;
@@ -860,6 +896,8 @@ static int tz_suspend(struct devfreq *devfreq)
 
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
+	priv->submit_boost_pending = false;
+	priv->last_submit_boost_ns = 0;
 	orion_reset_controller();
 	return 0;
 }

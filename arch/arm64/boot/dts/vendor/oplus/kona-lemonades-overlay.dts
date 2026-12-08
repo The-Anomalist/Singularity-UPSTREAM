@@ -17,7 +17,7 @@
 	oplus,pcb_range = <0 56>;
 };
 
-/* Singularity: experimental fixed GMU 650 MHz. */
+/* Singularity: experimental fixed GMU 700 MHz. */
 &gmu {
-	qcom,gmu-freq = <650000000>;
+	qcom,gmu-freq = <700000000>;
 };

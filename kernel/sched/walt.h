@@ -249,7 +249,10 @@ static inline unsigned int max_task_load(void)
 
 static inline u32 cpu_cycles_to_freq(u64 cycles, u64 period)
 {
-	return div64_u64(cycles, period);
+	if (unlikely(!period))
+		return 0;
+
+	return min_t(u64, U32_MAX, div64_u64(cycles, period));
 }
 
 static inline unsigned int cpu_cur_freq(int cpu)

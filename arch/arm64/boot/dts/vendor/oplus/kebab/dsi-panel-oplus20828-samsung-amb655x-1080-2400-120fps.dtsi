@@ -725,8 +725,9 @@
 					39 01 00 00 00 00 02 B0 B3
 					39 01 00 00 00 00 02 D3 25
 					39 01 00 00 00 00 03 FC A5 A5
-					39 01 00 00 00 00 03 F0 A5 A5
+					/* Select refresh before closing the F0 key. */
 					39 01 00 00 00 00 02 60 10
+					39 01 00 00 00 00 03 F0 A5 A5
 				];
 				qcom,mdss-dsi-on-command = [
 					/* DSC Setting */
@@ -814,8 +815,9 @@
 					39 01 00 00 00 00 02 B0 B3
 					39 01 00 00 00 00 02 D3 25
 					39 01 00 00 00 00 03 FC A5 A5
-					39 01 00 00 00 00 03 F0 A5 A5
+					/* Select refresh before closing the F0 key. */
 					39 01 00 00 00 00 02 60 10
+					39 01 00 00 00 00 03 F0 A5 A5
 					/* ACL Mode */
 					39 01 00 00 00 00 03 F0 5A 5A
 					39 01 00 00 00 00 02 55 00

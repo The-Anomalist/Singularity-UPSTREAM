@@ -4,6 +4,7 @@
  */
 
 #include <linux/syscore_ops.h>
+#include <linux/overflow.h>
 #include <linux/cpufreq.h>
 #include <linux/list_sort.h>
 #include <linux/jiffies.h>
@@ -2068,11 +2069,8 @@ update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
 	 * calculated frequency in such a case.
 	 */
 	if (!is_idle_task(rq->curr) || irqtime) {
-		if (unlikely(cur_cycles < p->cpu_cycles))
-			cycles_delta = cur_cycles + (U64_MAX - p->cpu_cycles);
-		else
-			cycles_delta = cur_cycles - p->cpu_cycles;
-		cycles_delta = cycles_delta * NSEC_PER_MSEC;
+		/* Unsigned subtraction handles counter wrap naturally. */
+		cycles_delta = cur_cycles - p->cpu_cycles;
 
 		if (event == IRQ_UPDATE && is_idle_task(p))
 			/*
@@ -2089,11 +2087,31 @@ update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
 			time_delta = wallclock - p->ravg.mark_start;
 		SCHED_BUG_ON((s64)time_delta < 0);
 
-		rq->task_exec_scale = DIV64_U64_ROUNDUP(cycles_delta *
-				topology_get_cpu_scale(NULL, cpu),
-				time_delta * rq->cluster->max_possible_freq);
+		/*
+		 * Preserve the previous execution scale when the sampling
+		 * interval or cycle counter cannot provide a valid estimate.
+		 */
+		if (time_delta && (s64)time_delta > 0 &&
+		    rq->cluster->max_possible_freq) {
+			u64 capacity = topology_get_cpu_scale(NULL, cpu);
+			u64 max_freq = rq->cluster->max_possible_freq;
+			u64 denominator, multiplier, numerator, rounded;
+
+			multiplier = capacity * NSEC_PER_MSEC;
+
+			if (multiplier &&
+			    !check_mul_overflow(time_delta, max_freq,
+						&denominator) &&
+			    !check_mul_overflow(cycles_delta, multiplier,
+						&numerator) &&
+			    !check_add_overflow(numerator, denominator - 1,
+						&rounded))
+				rq->task_exec_scale = min_t(u64, capacity,
+					div64_u64(rounded, denominator));
+		}
 		trace_sched_get_task_cpu_cycles(cpu, event,
-				cycles_delta, time_delta, p);
+				cycles_delta * NSEC_PER_MSEC,
+				time_delta, p);
 	}
 
 	p->cpu_cycles = cur_cycles;
@@ -3157,8 +3175,12 @@ void sched_update_cpu_freq_min_max(const cpumask_t *cpus, u32 fmin, u32 fmax)
 	spin_lock_irqsave(&cpu_freq_min_max_lock, flags);
 	cpumask_copy(&cpumask, cpus);
 
-	for_each_cpu(i, &cpumask)
-		WRITE_ONCE(thermal_cap_cpu[i], do_thermal_cap(i, fmax));
+	for_each_cpu(i, &cpumask) {
+		unsigned long capacity = do_thermal_cap(i, fmax);
+
+		if (READ_ONCE(thermal_cap_cpu[i]) != capacity)
+			WRITE_ONCE(thermal_cap_cpu[i], capacity);
+	}
 
 	for_each_cpu(i, &cpumask) {
 		cluster = cpu_rq(i)->cluster;

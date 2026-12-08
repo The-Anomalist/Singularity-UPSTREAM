@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -91,6 +92,7 @@ struct cpufreq_qcom {
 	char dcvsh_irq_name[MAX_FN_SIZE];
 	bool is_irq_enabled;
 	bool is_irq_requested;
+	bool is_irq_started;
 	bool has_hw_freq_status;
 	u32 up_rate_limit_us;
 	u32 down_rate_limit_us;
@@ -168,16 +170,25 @@ static ssize_t dcvsh_freq_limit_show(struct device *dev,
 			READ_ONCE(c->dcvsh_freq_limit));
 }
 
+static unsigned long
+qcom_cpufreq_hw_requested_rate(struct cpufreq_qcom *c);
+
 static unsigned long limits_mitigation_notify(struct cpufreq_qcom *c,
-					bool limit)
+					bool limit,
+					unsigned long *requested_rate)
 {
 	struct cpufreq_policy *policy;
 	u32 cpu;
-	unsigned long freq;
+	unsigned long freq, flags;
 
 	if (limit) {
+		spin_lock_irqsave(&c->transition_lock, flags);
+		if (requested_rate)
+			*requested_rate = qcom_cpufreq_hw_requested_rate(c);
+
 		freq = readl_relaxed(c->reg_bases[REG_DOMAIN_STATE]) &
 				GENMASK(7, 0);
+		spin_unlock_irqrestore(&c->transition_lock, flags);
 		freq = DIV_ROUND_CLOSEST_ULL(freq * c->xo_rate, 1000);
 		/* Preserve the previous limit on invalid readback. */
 		if (!freq)
@@ -224,16 +235,14 @@ static void limits_dcvsh_poll(struct work_struct *work)
 
 	mutex_lock(&c->dcvsh_lock);
 
-	freq_limit = limits_mitigation_notify(c, true);
-
-	dcvsh_freq = qcom_cpufreq_hw_requested_rate(c);
+	freq_limit = limits_mitigation_notify(c, true, &dcvsh_freq);
 
 	if (!freq_limit || !dcvsh_freq || freq_limit != dcvsh_freq) {
 		mod_delayed_work(system_highpri_wq, &c->freq_poll_work,
 				msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
 	} else {
 		/* Update scheduler before re-enabling the IRQ. */
-		if (!limits_mitigation_notify(c, false)) {
+		if (!limits_mitigation_notify(c, false, NULL)) {
 			mod_delayed_work(system_highpri_wq,
 					 &c->freq_poll_work,
 					 msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
@@ -295,7 +304,7 @@ static irqreturn_t dcvsh_handle_isr(int irq, void *data)
 
 		c->is_irq_enabled = false;
 		disable_irq_nosync(c->dcvsh_irq);
-		limits_mitigation_notify(c, true);
+		limits_mitigation_notify(c, true, NULL);
 		mod_delayed_work(system_highpri_wq, &c->freq_poll_work,
 				msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
 
@@ -330,16 +339,10 @@ static u64 qcom_cpufreq_get_cpu_cycle_counter(int cpu)
 	val = readl_relaxed_no_log(cpu_domain->reg_bases[REG_CYCLE_CNTR] +
 				   offset);
 
-	if (val < cpu_counter->prev_cycle_counter) {
-		/* Handle counter overflow */
-		cpu_counter->total_cycle_counter += (u64)UINT_MAX + 1 -
-			cpu_counter->prev_cycle_counter + val;
-		cpu_counter->prev_cycle_counter = val;
-	} else {
-		cpu_counter->total_cycle_counter += val -
-			cpu_counter->prev_cycle_counter;
-		cpu_counter->prev_cycle_counter = val;
-	}
+	/* Unsigned subtraction handles a 32-bit counter wrap. */
+	cpu_counter->total_cycle_counter +=
+		(u32)(val - cpu_counter->prev_cycle_counter);
+	cpu_counter->prev_cycle_counter = val;
 	cycle_counter_ret = cpu_counter->total_cycle_counter;
 	spin_unlock_irqrestore(&cpu_counter->lock, flags);
 
@@ -419,8 +422,9 @@ static bool qcom_cpufreq_hw_rate_limited(struct cpufreq_qcom *c,
 
 static int
 qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
-                          unsigned int index, bool *accepted,
-                          unsigned int *resolved_freq)
+			  unsigned int index, bool *accepted,
+			  unsigned int *resolved_freq,
+			  int thermal_state)
 {
 	struct cpufreq_qcom *c = policy->driver_data;
 	unsigned int actual_freq, curr_freq, curr_index, programmed_index;
@@ -428,16 +432,25 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 	unsigned long flags;
 	u64 now;
 	bool filtered = false;
+	bool allow_filter = accepted != NULL;
 	bool thermal_switch;
+	bool enforce_limits;
 	int ret = 0;
 
 	if (!c || !policy->freq_table || !c->freqs ||
 	    !c->lut_max_entries)
 		return -EINVAL;
 
-	if (index >= c->lut_max_entries ||
-	    policy->freq_table[index].frequency == CPUFREQ_ENTRY_INVALID ||
-	    policy->freq_table[index].frequency == CPUFREQ_TABLE_END)
+	if (index >= c->lut_max_entries)
+		return -EINVAL;
+
+	/*
+	 * Thermal aliases are hardware LUT entries and need not
+	 * be independently selectable through the cpufreq table.
+	 */
+	if (thermal_state < 0 &&
+	    (policy->freq_table[index].frequency == CPUFREQ_ENTRY_INVALID ||
+	     policy->freq_table[index].frequency == CPUFREQ_TABLE_END))
 		return -EINVAL;
 
 	/*
@@ -452,6 +465,30 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 		ret = -EIO;
 		goto unlock;
 	}
+	if (thermal_state >= 0) {
+		if (!c->skip_data.skip ||
+		    thermal_state > CPUFREQ_HW_HIGH_TEMP_LEVEL ||
+		    c->skip_data.high_temp_index >= c->lut_max_entries ||
+		    c->skip_data.low_temp_index >= c->lut_max_entries ||
+		    index != c->skip_data.high_temp_index) {
+			ret = -EINVAL;
+			goto unlock;
+		}
+
+		c->skip_data.final_index =
+			thermal_state == CPUFREQ_HW_HIGH_TEMP_LEVEL ?
+			c->skip_data.high_temp_index :
+			c->skip_data.low_temp_index;
+
+		/*
+		 * Change the thermal alias only when that operating
+		 * point is currently requested by the governor.
+		 */
+		if (curr_index != c->skip_data.high_temp_index &&
+		    curr_index != c->skip_data.low_temp_index)
+			goto unlock;
+	}
+
 	curr_freq = qcom_cpufreq_hw_resolve_rate(policy, curr_index);
 	actual_freq = curr_freq;
 
@@ -470,12 +507,22 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 		(curr_index == c->skip_data.high_temp_index ||
 		 curr_index == c->skip_data.low_temp_index);
 
+	/*
+	 * Policy limits take precedence over optional transition
+	 * filtering. Compare programmed rates, not attained rates.
+	 */
+	enforce_limits =
+		(c->freqs[curr_index] < READ_ONCE(policy->min) ||
+		 c->freqs[curr_index] > READ_ONCE(policy->max)) &&
+		c->freqs[programmed_index] >= READ_ONCE(policy->min) &&
+		c->freqs[programmed_index] <= READ_ONCE(policy->max);
+
 	if (programmed_index == curr_index)
 		goto update_scale;
 
-	/* Thermal row changes must bypass ordinary transition filters. */
-	if (!thermal_switch &&
-	    qcom_cpufreq_hw_within_hysteresis(c, curr_freq,
+	/* Only fast-switch callers can retry filtered requests. */
+	if (allow_filter && !thermal_switch && !enforce_limits &&
+	    qcom_cpufreq_hw_within_hysteresis(c, c->freqs[curr_index],
 					      policy->freq_table[index].frequency)) {
 		c->filtered_hyst_transitions++;
 		filtered = true;
@@ -484,7 +531,7 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 
 	now = ktime_get_ns();
 
-	if (!thermal_switch &&
+	if (allow_filter && !thermal_switch && !enforce_limits &&
 	    qcom_cpufreq_hw_rate_limited(c, curr_index,
 					programmed_index, now)) {
 		if (programmed_index > curr_index)
@@ -527,8 +574,9 @@ update_scale:
 	if (accepted)
 		*accepted = !filtered;
 
+	/* Report the accepted LUT request, not asynchronous status. */
 	if (resolved_freq)
-		*resolved_freq = actual_freq;
+		*resolved_freq = filtered ? 0 : c->freqs[programmed_index];
 
 unlock:
 	spin_unlock(&c->skip_data.lock);
@@ -542,7 +590,7 @@ qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 			     unsigned int index)
 {
 	/* Preserve the slow-path and thermal callers' existing return contract. */
-	return qcom_cpufreq_hw_set_index(policy, index, NULL, NULL);
+	return qcom_cpufreq_hw_set_index(policy, index, NULL, NULL, -1);
 }
 
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
@@ -579,15 +627,20 @@ qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 	unsigned int resolved_freq;
 	bool accepted;
 
-	index = policy->cached_resolved_idx;
+	/*
+	 * Resolve the current target rather than trusting a cached
+	 * index that may predate a policy limit change.
+	 */
+	index = cpufreq_frequency_table_target(policy, target_freq,
+					      CPUFREQ_RELATION_L);
 	if (index < 0)
 		return 0;
 
 	if (qcom_cpufreq_hw_set_index(policy, index, &accepted,
-				      &resolved_freq) || !accepted)
+				      &resolved_freq, -1) || !accepted)
 		return 0;
 
-	/* Reuse the frequency sampled during the transition. */
+	/* Return the accepted hardware LUT frequency. */
 	return resolved_freq;
 }
 
@@ -628,12 +681,14 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	if (c->dcvsh_irq > 0 && !c->is_irq_requested) {
 		snprintf(c->dcvsh_irq_name, sizeof(c->dcvsh_irq_name),
 					"dcvsh-irq-%d", policy->cpu);
-		/* Initialize state before the handler can execute. */
-		c->is_irq_enabled = true;
+		/* Defer mitigation until the policy is fully initialized. */
+		c->is_irq_enabled = false;
 		WRITE_ONCE(c->dcvsh_freq_limit, U32_MAX);
+		irq_set_status_flags(c->dcvsh_irq, IRQ_NOAUTOEN);
 		ret = devm_request_threaded_irq(cpu_dev, c->dcvsh_irq, NULL,
 			dcvsh_handle_isr, IRQF_TRIGGER_HIGH | IRQF_ONESHOT |
 			IRQF_NO_SUSPEND, c->dcvsh_irq_name, c);
+		irq_clear_status_flags(c->dcvsh_irq, IRQ_NOAUTOEN);
 		if (ret) {
 			c->is_irq_enabled = false;
 			dev_err(cpu_dev, "Failed to register irq %d\n", ret);
@@ -659,11 +714,29 @@ static struct freq_attr *qcom_cpufreq_hw_attr[] = {
 	NULL
 };
 
+static void qcom_cpufreq_start_dcvsh(struct cpufreq_policy *policy)
+{
+	struct cpufreq_qcom *c = policy->driver_data;
+
+	if (!c || !c->is_irq_requested)
+		return;
+
+	mutex_lock(&c->dcvsh_lock);
+	if (!c->is_irq_started) {
+		c->is_irq_started = true;
+		c->is_irq_enabled = true;
+		enable_irq(c->dcvsh_irq);
+	}
+	mutex_unlock(&c->dcvsh_lock);
+}
+
 static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 {
 	static struct thermal_cooling_device *cdev[NR_CPUS];
 	struct device_node *np;
 	unsigned int cpu = policy->cpu;
+
+	qcom_cpufreq_start_dcvsh(policy);
 
 	if (cdev[cpu])
 		return;
@@ -1287,8 +1360,7 @@ static int cpufreq_hw_set_cur_state(struct thermal_cooling_device *cdev,
 	struct cpufreq_cooling_cdev *cpu_cdev = cdev->devdata;
 	struct cpufreq_policy *policy;
 	struct cpufreq_qcom *c;
-	unsigned long flags;
-
+	int ret;
 
 	if (cpu_cdev->cpu_id == -1)
 		return -ENODEV;
@@ -1296,31 +1368,21 @@ static int cpufreq_hw_set_cur_state(struct thermal_cooling_device *cdev,
 	if (state > CPUFREQ_HW_HIGH_TEMP_LEVEL)
 		return -EINVAL;
 
-	if (cpu_cdev->cpu_cooling_state == state)
-		return 0;
-
 	policy = cpufreq_cpu_get_raw(cpu_cdev->cpu_id);
 	if (!policy)
-		return 0;
+		return -ENODEV;
 
 	c = policy->driver_data;
-	cpu_cdev->cpu_cooling_state = state;
+	if (!c || !c->skip_data.skip)
+		return -EINVAL;
 
-	if (state == CPUFREQ_HW_HIGH_TEMP_LEVEL) {
-		spin_lock_irqsave(&c->skip_data.lock, flags);
-		c->skip_data.final_index = c->skip_data.high_temp_index;
-		spin_unlock_irqrestore(&c->skip_data.lock, flags);
-	} else {
-		spin_lock_irqsave(&c->skip_data.lock, flags);
-		c->skip_data.final_index = c->skip_data.low_temp_index;
-		spin_unlock_irqrestore(&c->skip_data.lock, flags);
-	}
+	ret = qcom_cpufreq_hw_set_index(policy,
+					c->skip_data.high_temp_index,
+					NULL, NULL, state);
+	if (!ret)
+		WRITE_ONCE(cpu_cdev->cpu_cooling_state, state);
 
-	if (policy->cur != c->skip_data.freq)
-		return 0;
-
-	return qcom_cpufreq_hw_target_index(policy,
-					c->skip_data.high_temp_index);
+	return ret;
 }
 
 static int cpufreq_hw_get_cur_state(struct thermal_cooling_device *cdev,
@@ -1328,7 +1390,7 @@ static int cpufreq_hw_get_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct cpufreq_cooling_cdev *cpu_cdev = cdev->devdata;
 
-	*state = (cpu_cdev->cpu_cooling_state) ?
+	*state = READ_ONCE(cpu_cdev->cpu_cooling_state) ?
 			CPUFREQ_HW_HIGH_TEMP_LEVEL : CPUFREQ_HW_LOW_TEMP_LEVEL;
 
 	return 0;

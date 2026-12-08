@@ -188,12 +188,13 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
 }
 
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
-				   unsigned int next_freq)
+				   unsigned int next_freq, bool force)
 {
-	if (sg_policy->next_freq == next_freq)
+	if (!force && sg_policy->next_freq == next_freq)
 		return false;
 
-	if (sugov_up_down_rate_limit(sg_policy, time, next_freq)) {
+	if (!force &&
+	    sugov_up_down_rate_limit(sg_policy, time, next_freq)) {
 		/* Restore cached freq as next_freq is not changed */
 		sg_policy->cached_raw_freq = sg_policy->prev_cached_raw_freq;
 		return false;
@@ -278,14 +279,14 @@ static void sugov_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 }
 
 static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
-			      unsigned int next_freq)
+			      unsigned int next_freq, bool force)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int cpu;
 	unsigned int prev_freq = sg_policy->next_freq;
 	u64 prev_update_time = sg_policy->last_freq_update_time;
 
-	if (!sugov_update_next_freq(sg_policy, time, next_freq))
+	if (!sugov_update_next_freq(sg_policy, time, next_freq, force))
 		return;
 
 	sugov_track_cycles(sg_policy, sg_policy->policy->cur, time);
@@ -293,6 +294,7 @@ static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
 	if (!next_freq) {
 		/* A rejected request must remain eligible for a later retry. */
 		sg_policy->next_freq = prev_freq;
+		sg_policy->cached_raw_freq = sg_policy->prev_cached_raw_freq;
 		sg_policy->last_freq_update_time = prev_update_time;
 		sg_policy->need_freq_update = true;
 		return;
@@ -309,7 +311,7 @@ static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
 static void sugov_deferred_update(struct sugov_policy *sg_policy, u64 time,
 				  unsigned int next_freq)
 {
-	if (!sugov_update_next_freq(sg_policy, time, next_freq))
+	if (!sugov_update_next_freq(sg_policy, time, next_freq, false))
 		return;
 
 	if (use_pelt())
@@ -892,7 +894,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	 * and deferred frequency accounting.
 	 */
 	if (sg_policy->policy->fast_switch_enabled)
-		sugov_fast_switch(sg_policy, time, next_f);
+		sugov_fast_switch(sg_policy, time, next_f, false);
 	else
 		sugov_deferred_update(sg_policy, time, next_f);
 
@@ -1003,7 +1005,7 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 		next_f = sugov_next_freq_shared(sg_cpu, time);
 
 		if (sg_policy->policy->fast_switch_enabled)
-			sugov_fast_switch(sg_policy, time, next_f);
+			sugov_fast_switch(sg_policy, time, next_f, false);
 		else
 			sugov_deferred_update(sg_policy, time, next_f);
 	}
@@ -1786,7 +1788,8 @@ static void sugov_limits(struct cpufreq_policy *policy)
 		 */
 		freq = cpufreq_driver_resolve_freq(policy, freq);
 		sg_policy->cached_raw_freq = freq;
-		sugov_fast_switch(sg_policy, now, freq);
+		/* Reapply explicit limits even when the target is unchanged. */
+		sugov_fast_switch(sg_policy, now, freq, true);
 		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	}
 

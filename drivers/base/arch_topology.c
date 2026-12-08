@@ -31,6 +31,8 @@ void arch_set_freq_scale(struct cpumask *cpus, unsigned long cur_freq,
 	if (!max_freq)
 		return;
 
+	/* Keep frequency invariance within the CPU capacity range. */
+	cur_freq = min(cur_freq, max_freq);
 	scale = (cur_freq << SCHED_CAPACITY_SHIFT) / max_freq;
 
 	for_each_cpu(i, cpus) {
