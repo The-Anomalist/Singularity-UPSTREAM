@@ -809,10 +809,7 @@ static int rpmh_gmu_arc_votes_init(struct gmu_device *gmu,
 	/* Hardcoded values of GMU CX voltage levels */
 	u16 gmu_cx_vlvl[] = { 0, RPMH_REGULATOR_LEVEL_MIN_SVS };
 
-	/* Match the experimental GPUCC CX corners above 500 MHz. */
-	if (gmu->freq > 650000000)
-		gmu_cx_vlvl[1] = RPMH_REGULATOR_LEVEL_NOM_L1;
-	else if (gmu->freq > 500000000)
+	if (gmu->freq > 500000000)
 		gmu_cx_vlvl[1] = RPMH_REGULATOR_LEVEL_NOM;
 
 	return setup_volt_dependency_tbl(gmu->rpmh_votes.cx_votes, pri_rail,
@@ -1644,7 +1641,7 @@ static int gmu_read_dt_tunables(struct gmu_device *gmu)
 
 	gmu->freq = GMU_FREQUENCY;
 	if (!of_property_read_u32(dev->of_node, "qcom,gmu-freq", &freq) &&
-		freq >= 200000000 && freq <= 700000000)
+		freq >= 200000000 && freq <= 650000000)
 		gmu->freq = freq;
 	else if (freq)
 		dev_warn(dev, "Ignoring invalid qcom,gmu-freq=%u\n", freq);
@@ -1656,7 +1653,7 @@ static int gmu_read_dt_tunables(struct gmu_device *gmu)
 	rounded = clk_round_rate(gmu->clks[0], gmu->freq);
 	if (rounded < 0)
 		return (int)rounded;
-	if (rounded < 200000000 || rounded > 700000000)
+	if (rounded < 200000000 || rounded > 650000000)
 		return -EINVAL;
 
 	dev_info(dev, "GMU clock: requested %u Hz, selected %ld Hz\n",

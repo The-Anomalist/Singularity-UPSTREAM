@@ -8,8 +8,8 @@
 	gpu_opp_table_v2: gpu-opp-table_v2 {
 		compatible = "operating-points-v2";
 
-		opp-881000000 {
-			opp-hz = /bits/ 64 <881000000>;
+		opp-932000000 {
+			opp-hz = /bits/ 64 <932000000>;
 			opp-microvolt = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
 		};
 
@@ -145,7 +145,7 @@
 
 			qcom,gpu-pwrlevel@0 {
 				reg = <0>;
-				qcom,gpu-freq = <881000000>;
+				qcom,gpu-freq = <932000000>;
 				qcom,bus-freq-ddr7 = <13>;
 				qcom,bus-min-ddr7 = <10>;
 				qcom,bus-max-ddr7 = <13>;
@@ -330,7 +330,7 @@
 
 			qcom,gpu-pwrlevel@0 {
 				reg = <0>;
-				qcom,gpu-freq = <881000000>;
+				qcom,gpu-freq = <932000000>;
 				qcom,bus-freq-ddr7 = <13>;
 				qcom,bus-min-ddr7 = <11>;
 				qcom,bus-max-ddr7 = <13>;
@@ -515,7 +515,7 @@
 
 			qcom,gpu-pwrlevel@0 {
 				reg = <0>;
-				qcom,gpu-freq = <881000000>;
+				qcom,gpu-freq = <932000000>;
 				qcom,bus-freq-ddr7 = <13>;
 				qcom,bus-min-ddr7 = <11>;
 				qcom,bus-max-ddr7 = <13>;
@@ -803,7 +803,7 @@
 
 			qcom,gpu-pwrlevel@0 {
 				reg = <0>;
-				qcom,gpu-freq = <881000000>;
+				qcom,gpu-freq = <932000000>;
 				qcom,bus-freq-ddr7 = <13>;
 				qcom,bus-min-ddr7 = <11>;
 				qcom,bus-max-ddr7 = <13>;
@@ -984,7 +984,7 @@
 	interconnects = <&kona_icc KONA_ICC_GMU_TO_LLCC>,
 			<&kona_icc KONA_ICC_GMU_TO_MEM>;
 	interconnect-names = "gmu-llcc", "gmu-ddr";
-	qcom,gmu-freq = <700000000>;
+	qcom,gmu-freq = <650000000>;
 	qcom,gmu-icc-bw-avg-kbps = <1 292968 585937 878906>;
 	qcom,gmu-icc-bw-peak-kbps = <1 1171875 2343750 3515625>;
 };

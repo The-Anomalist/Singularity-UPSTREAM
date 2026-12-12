@@ -66,7 +66,7 @@ static void do_partner_resume_event(struct work_struct *work);
 static struct workqueue_struct *workqueue;
 
 /* A new frame is not a new burst; only rearm after a real submission gap. */
-#define ORION_SUBMIT_IDLE_MS	64
+#define ORION_SUBMIT_IDLE_MS	16
 static u64 orion_last_submit_ns;
 
 static inline u32 tz_sample_floor(struct devfreq_msm_adreno_tz_data *priv)

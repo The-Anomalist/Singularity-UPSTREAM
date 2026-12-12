@@ -106,7 +106,6 @@ static const struct freq_tbl ftbl_gpu_cc_gmu_clk_src[] = {
 	F(500000000, P_GPU_CC_PLL1_OUT_MAIN, 1, 0, 0),
 	F(600000000, P_GPU_CC_PLL1_OUT_MAIN, 1, 0, 0),
 	F(650000000, P_GPU_CC_PLL1_OUT_MAIN, 1, 0, 0),
-	F(700000000, P_GPU_CC_PLL1_OUT_MAIN, 1, 0, 0),
 	{ }
 };
 
@@ -129,9 +128,7 @@ static struct clk_rcg2 gpu_cc_gmu_clk_src = {
 		.rate_max = (unsigned long[VDD_NUM]) {
 			[VDD_MIN] = 200000000,
 			[VDD_LOW] = 500000000,
-			[VDD_NOMINAL] = 650000000,
-			/* Experimental GMU OC; keep firmware CX votes in sync. */
-			[VDD_NOMINAL_L1] = 700000000},
+			[VDD_NOMINAL] = 650000000},
 	},
 };
 
