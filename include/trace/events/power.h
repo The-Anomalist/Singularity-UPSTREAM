@@ -729,6 +729,38 @@ TRACE_EVENT(cache_hwmon_update,
 	TP_printk("dev=%s freq=%lu", __get_str(name), __entry->freq)
 );
 
+/*
+ * Common PMU sample, emitted once per CPU per memlat group update.
+ * valid: bit 0 = instructions, bit 1 = cycles, bit 2 = stall ratio.
+ * Instruction/cycle reads are sequential, not an atomic PMU group snapshot.
+ */
+TRACE_EVENT(memlat_cpu_sample,
+	TP_PROTO(unsigned int cpu, unsigned long inst, unsigned long cycles,
+		 unsigned long interval_us, unsigned int valid),
+
+	TP_ARGS(cpu, inst, cycles, interval_us, valid),
+
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned long, inst)
+		__field(unsigned long, cycles)
+		__field(unsigned long, interval_us)
+		__field(unsigned int, valid)
+	),
+
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->inst = inst;
+		__entry->cycles = cycles;
+		__entry->interval_us = interval_us;
+		__entry->valid = valid;
+	),
+
+	TP_printk("cpu=%u inst=%lu cycles=%lu interval_us=%lu valid=0x%x",
+		__entry->cpu, __entry->inst, __entry->cycles,
+		__entry->interval_us, __entry->valid)
+);
+
 TRACE_EVENT(memlat_dev_meas,
 	TP_PROTO(const char *name, unsigned int dev_id, unsigned long inst,
 		 unsigned long mem, unsigned long freq, unsigned int stall,
