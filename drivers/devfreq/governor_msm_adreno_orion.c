@@ -66,7 +66,7 @@ static void do_partner_resume_event(struct work_struct *work);
 static struct workqueue_struct *workqueue;
 
 /* A new frame is not a new burst; only rearm after a real submission gap. */
-#define ORION_SUBMIT_IDLE_MS	16
+#define ORION_DEFAULT_SUBMIT_IDLE_MS	16
 static u64 orion_last_submit_ns;
 
 static inline u32 tz_sample_floor(struct devfreq_msm_adreno_tz_data *priv)
@@ -94,14 +94,21 @@ static inline u32 tz_submit_boost_step(struct devfreq_msm_adreno_tz_data *priv)
 	return priv->submit_boost_step ?: 1;
 }
 
+/* Tuned below the controller struct definition; see orion_submit_idle_ms(). */
+static u32 orion_submit_idle_ms(void);
+
 static void tz_mark_submit_boost(struct devfreq_msm_adreno_tz_data *priv)
 {
 	u64 now = ktime_get_ns();
 	u64 interval = (u64)tz_submit_boost_ms(priv) * NSEC_PER_MSEC;
 	u64 idle_interval = max_t(u64, interval,
-			(u64)ORION_SUBMIT_IDLE_MS * NSEC_PER_MSEC);
+			(u64)orion_submit_idle_ms() * NSEC_PER_MSEC);
 	bool new_burst = !orion_last_submit_ns ||
 			now - orion_last_submit_ns >= idle_interval;
+
+	/* A window of 0 ms disables submit boost entirely. */
+	if (priv->submit_boost_ms == 0)
+		return;
 
 	orion_last_submit_ns = now;
 	if (!new_burst || now - priv->last_submit_boost_ns < interval)
@@ -142,7 +149,17 @@ static int tz_apply_submit_boost(struct devfreq_msm_adreno_tz_data *priv,
 #define ORION_DEFAULT_BOOST_THRESHOLD	80
 #define ORION_DEFAULT_DOWN_SAMPLES	3
 #define ORION_DEFAULT_BOOST_SAMPLES	4
-#define ORION_EWMA_WEIGHT		4
+#define ORION_DEFAULT_UP_SAMPLES		1
+#define ORION_DEFAULT_EWMA_WEIGHT	4
+#define ORION_DEFAULT_TREND_THRESHOLD	12
+#define ORION_DEFAULT_TREND_BOOST	20
+#define ORION_DEFAULT_DOWN_STEPS	2
+
+/* Store bounds for the KGSL-provided tuning values exposed through sysfs. */
+#define ORION_PRIV_MS_MAX		10000
+#define ORION_PRIV_CEILING_MS_MAX	100000
+#define ORION_PRIV_BOOST_MS_MAX		1000
+#define ORION_PRIV_STEP_MAX		16
 
 struct orion_controller {
 	u64 work_ewma;
@@ -161,6 +178,22 @@ struct orion_controller {
 	u32 tz_level;
 	u32 target_level;
 	u32 last_context_count;
+	/* Software tuning values exposed through sysfs. */
+	u32 ewma_weight;
+	u32 trend_threshold;
+	u32 trend_boost;
+	u32 down_steps;
+	u32 submit_idle_ms;
+	u32 up_samples;
+	u32 up_streak;
+	struct devfreq *devfreq;
+	/* Decision and transition accounting for orion_stats. */
+	u64 stat_samples;
+	u64 stat_up_transitions;
+	u64 stat_down_transitions;
+	u64 stat_boost_acquisitions;
+	u64 stat_tz_decisions;
+	u64 stat_software_decisions;
 	bool initialized;
 };
 
@@ -170,7 +203,18 @@ static struct orion_controller orion = {
 	.boost_threshold = ORION_DEFAULT_BOOST_THRESHOLD,
 	.down_samples = ORION_DEFAULT_DOWN_SAMPLES,
 	.boost_samples = ORION_DEFAULT_BOOST_SAMPLES,
+	.ewma_weight = ORION_DEFAULT_EWMA_WEIGHT,
+	.trend_threshold = ORION_DEFAULT_TREND_THRESHOLD,
+	.trend_boost = ORION_DEFAULT_TREND_BOOST,
+	.down_steps = ORION_DEFAULT_DOWN_STEPS,
+	.submit_idle_ms = ORION_DEFAULT_SUBMIT_IDLE_MS,
+	.up_samples = ORION_DEFAULT_UP_SAMPLES,
 };
+
+static u32 orion_submit_idle_ms(void)
+{
+	return READ_ONCE(orion.submit_idle_ms);
+}
 
 static void orion_reset_controller(void)
 {
@@ -186,6 +230,13 @@ static void orion_reset_controller(void)
 	orion.tz_level = 0;
 	orion.target_level = 0;
 	orion.last_context_count = 0;
+	orion.up_streak = 0;
+	orion.stat_samples = 0;
+	orion.stat_up_transitions = 0;
+	orion.stat_down_transitions = 0;
+	orion.stat_boost_acquisitions = 0;
+	orion.stat_tz_decisions = 0;
+	orion.stat_software_decisions = 0;
 	orion.initialized = false;
 	orion_last_submit_ns = 0;
 }
@@ -230,14 +281,22 @@ static int orion_refine_target(struct devfreq *devfreq, int current_level,
 	u32 up_threshold = max_t(u32, 1, READ_ONCE(orion.up_threshold));
 	u32 down_threshold = READ_ONCE(orion.down_threshold);
 	u32 down_samples = READ_ONCE(orion.down_samples);
+	u32 weight = max_t(u32, 2, READ_ONCE(orion.ewma_weight));
+	u32 trend_threshold = max_t(u32, 1, READ_ONCE(orion.trend_threshold));
+	u32 trend_boost = max_t(u32, 1, READ_ONCE(orion.trend_boost));
+	u32 down_steps = max_t(u32, 1, READ_ONCE(orion.down_steps));
+	u32 up_samples = max_t(u32, 1, READ_ONCE(orion.up_samples));
 	unsigned long current_freq =
 		devfreq->profile->freq_table[current_level];
 	u64 work = (u64)current_freq * load;
 	u32 demand, trend;
+	bool first_sample;
 	int adaptive_level;
 	int target;
 	int max_level = devfreq->profile->max_state - 1;
 
+	orion.stat_samples++;
+	first_sample = !orion.initialized;
 	if (!orion.initialized) {
 		orion.work_ewma = work;
 		orion.previous_work = work;
@@ -246,10 +305,10 @@ static int orion_refine_target(struct devfreq *devfreq, int current_level,
 		orion.last_level = tz_level;
 		orion.initialized = true;
 	} else {
-		orion.work_ewma = (orion.work_ewma *
-			(ORION_EWMA_WEIGHT - 1) + work) / ORION_EWMA_WEIGHT;
-		orion.load_ewma = (orion.load_ewma * (ORION_EWMA_WEIGHT - 1) +
-				  load) / ORION_EWMA_WEIGHT;
+		orion.work_ewma = (orion.work_ewma * (weight - 1) +
+				  work) / weight;
+		orion.load_ewma = (orion.load_ewma * (weight - 1) +
+				  load) / weight;
 	}
 
 	/*
@@ -263,18 +322,32 @@ static int orion_refine_target(struct devfreq *devfreq, int current_level,
 	demand = min_t(u64, 100,
 		div64_u64(max(work, orion.work_ewma),
 			  max(current_freq, 1UL)));
-	if (trend >= 12)
+	if (trend >= trend_threshold)
 		demand = min(100U, demand + trend / 2);
 
 	adaptive_level = orion_demand_level(devfreq, current_level, demand);
 	target = adaptive_level;
 
 	/* Saturation or rising measured work acquires a bounded boost lease. */
-	if (load >= READ_ONCE(orion.boost_threshold) || trend >= 20)
+	if (load >= READ_ONCE(orion.boost_threshold) || trend >= trend_boost) {
 		orion.boost_hold = READ_ONCE(orion.boost_samples);
-	else if (orion.boost_hold)
+		orion.stat_boost_acquisitions++;
+	} else if (orion.boost_hold) {
 		orion.boost_hold--;
-	if (demand >= up_threshold || orion.boost_hold)
+	}
+
+	/*
+	 * Require up_samples consecutive over-threshold samples before an
+	 * up-boost lease is honored, mirroring the down-scale hysteresis.
+	 */
+	if (demand >= up_threshold) {
+		if (orion.up_streak < up_samples)
+			orion.up_streak++;
+	} else {
+		orion.up_streak = 0;
+	}
+	if ((demand >= up_threshold && orion.up_streak >= up_samples) ||
+	    orion.boost_hold)
 		target = min(target, tz_level);
 
 	/*
@@ -293,8 +366,8 @@ static int orion_refine_target(struct devfreq *devfreq, int current_level,
 		    orion.low_load_samples < down_samples)
 			target = current_level;
 		else {
-			/* Very light work can shed two OPPs; normal descent is one. */
-			int steps = demand <= down_threshold ? 2 : 1;
+			/* Very light work can shed more OPPs; normal descent is one. */
+			int steps = demand <= down_threshold ? down_steps : 1;
 
 			target = min(target, current_level + steps);
 			orion.low_load_samples = 0;
@@ -302,6 +375,12 @@ static int orion_refine_target(struct devfreq *devfreq, int current_level,
 	}
 
 	target = clamp(target, 0, max_level);
+	if (!first_sample) {
+		if (target > orion.last_level)
+			orion.stat_up_transitions++;
+		else if (target < orion.last_level)
+			orion.stat_down_transitions++;
+	}
 	orion.previous_load = load;
 	orion.previous_work = work;
 	orion.demand = demand;
@@ -338,6 +417,135 @@ ORION_TUNABLE(down_threshold, down_threshold, 0, 99);
 ORION_TUNABLE(boost_threshold, boost_threshold, 1, 100);
 ORION_TUNABLE(down_samples, down_samples, 1, 20);
 ORION_TUNABLE(boost_samples, boost_samples, 0, 20);
+ORION_TUNABLE(ewma_weight, ewma_weight, 2, 16);
+ORION_TUNABLE(trend_threshold, trend_threshold, 1, 100);
+ORION_TUNABLE(trend_boost, trend_boost, 1, 100);
+ORION_TUNABLE(down_steps, down_steps, 1, 4);
+ORION_TUNABLE(submit_idle_ms, submit_idle_ms, 4, 100);
+ORION_TUNABLE(up_samples, up_samples, 1, 10);
+
+/*
+ * The KGSL tuning values live in the private profile data, not in the
+ * controller.  They are reachable through the devfreq instance captured
+ * at tz_start; access returns -ENODEV while the GPU is stopped.
+ */
+static struct devfreq_msm_adreno_tz_data *orion_priv(void)
+{
+	struct devfreq *devfreq = READ_ONCE(orion.devfreq);
+
+	return devfreq ? devfreq->data : NULL;
+}
+
+#define ORION_PRIV_U32_ATTR(_name, _field, _min, _max) \
+static ssize_t orion_##_name##_show(struct device *dev, \
+		struct device_attribute *attr, char *buf) \
+{ \
+	struct devfreq_msm_adreno_tz_data *priv = orion_priv(); \
+	\
+	if (!priv) \
+		return -ENODEV; \
+	return scnprintf(buf, PAGE_SIZE, "%u\n", priv->_field); \
+} \
+static ssize_t orion_##_name##_store(struct device *dev, \
+		struct device_attribute *attr, const char *buf, size_t count) \
+{ \
+	struct devfreq_msm_adreno_tz_data *priv = orion_priv(); \
+	unsigned int value; \
+	int ret = kstrtouint(buf, 0, &value); \
+	\
+	if (ret) \
+		return ret; \
+	if (!priv) \
+		return -ENODEV; \
+	if (value < (_min) || value > (_max)) \
+		return -EINVAL; \
+	priv->_field = value; \
+	return count; \
+} \
+static DEVICE_ATTR_RW(orion_##_name)
+
+/* 0 disables the submit boost; nonzero values are applied by KGSL. */
+ORION_PRIV_U32_ATTR(tz_sample_floor, tz_sample_floor, 1, ORION_PRIV_MS_MAX);
+ORION_PRIV_U32_ATTR(tz_min_busy, tz_min_busy, 1, ORION_PRIV_MS_MAX);
+ORION_PRIV_U32_ATTR(tz_busy_ceiling, tz_busy_ceiling,
+			1, ORION_PRIV_CEILING_MS_MAX);
+ORION_PRIV_U32_ATTR(submit_boost_ms, submit_boost_ms,
+			0, ORION_PRIV_BOOST_MS_MAX);
+ORION_PRIV_U32_ATTR(submit_boost_step, submit_boost_step, 1, ORION_PRIV_STEP_MAX);
+
+static ssize_t disable_busy_time_burst_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct devfreq_msm_adreno_tz_data *priv = orion_priv();
+
+	if (!priv)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			priv->disable_busy_time_burst);
+}
+
+static ssize_t disable_busy_time_burst_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct devfreq_msm_adreno_tz_data *priv = orion_priv();
+	bool value;
+	int ret = kstrtobool(buf, &value);
+
+	if (ret)
+		return ret;
+	if (!priv)
+		return -ENODEV;
+	priv->disable_busy_time_burst = value;
+	return count;
+}
+static DEVICE_ATTR_RW(disable_busy_time_burst);
+
+/*
+ * Context-aware enablement is owned by KGSL: tz_init clears it when CA
+ * initialization fails and the TZ update entry reads it live, so report
+ * the current value instead of caching one.
+ */
+static ssize_t ctxt_aware_enable_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct devfreq_msm_adreno_tz_data *priv = orion_priv();
+
+	if (!priv)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "%d\n", priv->ctxt_aware_enable);
+}
+static DEVICE_ATTR_RO(ctxt_aware_enable);
+
+static ssize_t orion_stats_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"samples=%llu up=%llu down=%llu boosts=%llu tz=%llu sw=%llu\n",
+		(unsigned long long)orion.stat_samples,
+		(unsigned long long)orion.stat_up_transitions,
+		(unsigned long long)orion.stat_down_transitions,
+		(unsigned long long)orion.stat_boost_acquisitions,
+		(unsigned long long)orion.stat_tz_decisions,
+		(unsigned long long)orion.stat_software_decisions);
+}
+static DEVICE_ATTR_RO(orion_stats);
+
+static ssize_t orion_reset_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	unsigned int value;
+	int ret = kstrtouint(buf, 0, &value);
+
+	if (ret)
+		return ret;
+	if (value != 1)
+		return -EINVAL;
+
+	/* Reset accounting and statistics, keeping app-selected policy. */
+	orion_reset_controller();
+	return count;
+}
+static DEVICE_ATTR_WO(orion_reset);
 
 static ssize_t orion_state_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
@@ -426,6 +634,21 @@ static const struct device_attribute *adreno_tz_attr_list[] = {
 		&dev_attr_orion_boost_threshold,
 		&dev_attr_orion_down_samples,
 		&dev_attr_orion_boost_samples,
+		&dev_attr_orion_ewma_weight,
+		&dev_attr_orion_trend_threshold,
+		&dev_attr_orion_trend_boost,
+		&dev_attr_orion_down_steps,
+		&dev_attr_orion_submit_idle_ms,
+		&dev_attr_orion_up_samples,
+		&dev_attr_orion_tz_sample_floor,
+		&dev_attr_orion_tz_min_busy,
+		&dev_attr_orion_tz_busy_ceiling,
+		&dev_attr_orion_submit_boost_ms,
+		&dev_attr_orion_submit_boost_step,
+		&dev_attr_disable_busy_time_burst,
+		&dev_attr_ctxt_aware_enable,
+		&dev_attr_orion_stats,
+		&dev_attr_orion_reset,
 		&dev_attr_orion_state,
 		NULL
 };
@@ -726,15 +949,19 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	 */
 	if (!priv->tz_available) {
 		val = 0;
+		orion.stat_software_decisions++;
 	} else if (!priv->disable_busy_time_burst &&
 			priv->bin.busy_time > tz_busy_ceiling(priv)) {
+		/* Local burst escalation, decided without TrustZone. */
 		val = -1 * level;
+		orion.stat_software_decisions++;
 	} else {
 		scm_data[0] = level;
 		scm_data[1] = priv->bin.total_time;
 		/* Busy time already measures work; panel Hz is not GPU demand. */
 		scm_data[2] = priv->bin.busy_time;
 		scm_data[3] = context_count;
+		orion.stat_tz_decisions++;
 		result = __secure_tz_update_entry3(scm_data, sizeof(scm_data),
 					&val, sizeof(val), priv);
 		if (result < 0)
@@ -825,6 +1052,7 @@ static int tz_start(struct devfreq *devfreq)
 	 */
 	devfreq->data = gpu_profile->private_data;
 	partner_gpu_profile = gpu_profile;
+	WRITE_ONCE(orion.devfreq, devfreq);
 
 	priv = devfreq->data;
 	orion_reset_controller();
@@ -883,6 +1111,7 @@ static int tz_stop(struct devfreq *devfreq)
 	/* leaving the governor and cleaning the pointer to private data */
 	devfreq->data = NULL;
 	partner_gpu_profile = NULL;
+	WRITE_ONCE(orion.devfreq, NULL);
 	return 0;
 }
 

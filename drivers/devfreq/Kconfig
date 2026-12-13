@@ -149,6 +149,9 @@ config DEVFREQ_GOV_QCOM_ADRENO_ORION
 	  retaining short samples to avoid unnecessary frequency transitions.
 	  It does not exchange policy or telemetry with CPU, NPU, display, or
 	  memory governors.
+	  While the GPU is active, the governor exposes its thresholds,
+	  hysteresis, submit-boost behavior, and decision statistics as
+	  sysfs attributes on the devfreq device.
 
 config DEVFREQ_GOV_QCOM_GPUBW_MON
 	tristate "GPU BW voting governor"
