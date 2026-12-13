@@ -363,20 +363,6 @@ static unsigned int qcom_cpufreq_hw_get_actual_rate(struct cpufreq_qcom *c)
 	return DIV_ROUND_CLOSEST_ULL(freq * c->xo_rate, 1000);
 }
 
-static inline unsigned int
-qcom_cpufreq_hw_resolve_rate(struct cpufreq_policy *policy, unsigned int index)
-{
-	struct cpufreq_qcom *c = policy->driver_data;
-	unsigned int actual_freq;
-
-	actual_freq = qcom_cpufreq_hw_get_actual_rate(c);
-	if (actual_freq)
-		return actual_freq;
-
-	/* A hardware thermal alias may be invalid in the Linux table. */
-	return c->freqs[index];
-}
-
 static bool qcom_cpufreq_hw_within_hysteresis(struct cpufreq_qcom *c,
 					      unsigned int from_freq,
 					      unsigned int to_freq)
@@ -427,7 +413,7 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 			  int thermal_state)
 {
 	struct cpufreq_qcom *c = policy->driver_data;
-	unsigned int actual_freq, curr_freq, curr_index, programmed_index;
+	unsigned int scale_freq, curr_index, programmed_index;
 	unsigned int max_freq;
 	unsigned long flags;
 	u64 now;
@@ -489,9 +475,6 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 			goto unlock;
 	}
 
-	curr_freq = qcom_cpufreq_hw_resolve_rate(policy, curr_index);
-	actual_freq = curr_freq;
-
 	if (c->skip_data.skip && index == c->skip_data.high_temp_index)
 		programmed_index = c->skip_data.final_index;
 	else
@@ -548,26 +531,21 @@ qcom_cpufreq_hw_set_index(struct cpufreq_policy *policy,
 	c->last_freq_update_ns = now;
 	c->last_index = programmed_index;
 
-	actual_freq = qcom_cpufreq_hw_get_actual_rate(c);
-	if (!actual_freq) {
-		u32 readback;
-
-		readback = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
-		if (readback < c->lut_max_entries)
-			actual_freq = c->freqs[readback];
-	}
-	if (!actual_freq)
-		actual_freq = curr_freq;
-
 update_scale:
+	/*
+	 * Account for the accepted software vote. EPSS status may
+	 * still describe the previous asynchronous transition.
+	 * WALT cycles and DCVSH track execution and mitigation.
+	 */
+	scale_freq = c->freqs[filtered ? curr_index : programmed_index];
 	max_freq = READ_ONCE(policy->cpuinfo.max_freq);
 
-	if (actual_freq && max_freq &&
-	    (c->last_scale_freq != actual_freq ||
+	if (scale_freq && max_freq &&
+	    (c->last_scale_freq != scale_freq ||
 	     c->last_scale_max_freq != max_freq)) {
-		arch_set_freq_scale(policy->related_cpus, actual_freq,
+		arch_set_freq_scale(policy->related_cpus, scale_freq,
 				    max_freq);
-		c->last_scale_freq = actual_freq;
+		c->last_scale_freq = scale_freq;
 		c->last_scale_max_freq = max_freq;
 	}
 
