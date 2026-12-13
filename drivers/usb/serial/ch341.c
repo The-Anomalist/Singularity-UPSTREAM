@@ -600,7 +600,7 @@ static int ch341_tiocmget(struct tty_struct *tty)
 	return result;
 }
 
-static int ch341_reset_resume(struct usb_serial *serial)
+static int ch341_resume(struct usb_serial *serial)
 {
 	struct usb_serial_port *port = serial->port[0];
 	struct ch341_private *priv;
@@ -610,9 +610,7 @@ static int ch341_reset_resume(struct usb_serial *serial)
 	if (!priv)
 		return 0;
 
-	/* reconfigure ch341 serial port after bus-reset */
-	ch341_configure(serial->dev, priv);
-
+	/* Generic resume only restarts bulk transfers. */
 	if (tty_port_initialized(&port->port)) {
 		ret = usb_submit_urb(port->interrupt_in_urb, GFP_NOIO);
 		if (ret) {
@@ -629,6 +627,24 @@ static int ch341_reset_resume(struct usb_serial *serial)
 	}
 
 	return usb_serial_generic_resume(serial);
+}
+
+static int ch341_reset_resume(struct usb_serial *serial)
+{
+	struct usb_serial_port *port = serial->port[0];
+	struct ch341_private *priv = usb_get_serial_port_data(port);
+	int ret;
+
+	if (!priv)
+		return 0;
+
+	ret = ch341_configure(serial->dev, priv);
+	if (ret < 0) {
+		dev_err(&port->dev, "failed to restore configuration: %d\n", ret);
+		return ret;
+	}
+
+	return ch341_resume(serial);
 }
 
 static struct usb_serial_driver ch341_device = {
@@ -650,6 +666,7 @@ static struct usb_serial_driver ch341_device = {
 	.read_int_callback = ch341_read_int_callback,
 	.port_probe        = ch341_port_probe,
 	.port_remove       = ch341_port_remove,
+	.resume            = ch341_resume,
 	.reset_resume      = ch341_reset_resume,
 };
 
