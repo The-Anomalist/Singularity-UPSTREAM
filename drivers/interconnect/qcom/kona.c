@@ -8317,6 +8317,18 @@ static void kona_icc_packed_parameter_changed(struct kona_icc_provider *qp,
 }
 
 
+static bool kona_icc_idle_alias_absent(int ret, bool missing_alias,
+				     u64 ab, u64 ib)
+{
+	/*
+	 * cmd_db_read_addr() was consulted only after cmd_db_ready(). A
+	 * nonexistent resource has no idle vote to withdraw. Do not leave
+	 * zero requests dirty forever, retrying them on unrelated replays.
+	 * Nonzero requests and real RPMh failures must remain pending.
+	 */
+	return ret == -ENODEV && missing_alias && !ab && !ib;
+}
+
 static bool kona_icc_replay_req_votes(struct kona_icc_provider *qp)
 {
 	bool need_retry = false;
@@ -8346,6 +8358,7 @@ static bool kona_icc_replay_req_votes(struct kona_icc_provider *qp)
 	for_each_set_bit(i, qp->replay_scan_nodes, qp->num_nodes) {
 		u64 ab = qp->eff_ab[i];
 		u64 ib = qp->eff_ib[i];
+		bool missing_alias = false;
 		bool retry = false;
 		int ret;
 
@@ -8381,8 +8394,10 @@ static bool kona_icc_replay_req_votes(struct kona_icc_provider *qp)
 			continue;
 		}
 
-		ret = kona_icc_send_node_votes(qp, i, ab, ib, &retry, NULL);
-		if (ret == 0) {
+		ret = kona_icc_send_node_votes(qp, i, ab, ib, &retry,
+					      &missing_alias);
+		if (!ret ||
+		    kona_icc_idle_alias_absent(ret, missing_alias, ab, ib)) {
 			kona_icc_clear_dirty(qp, i);
 		} else if (ret == -EAGAIN || retry) {
 			need_retry = true;
@@ -8410,6 +8425,7 @@ static bool kona_icc_replay_req_votes_role(struct kona_icc_provider *qp,
 	int i;
 
 	for (i = 0; i < qp->num_nodes; i++) {
+		bool missing_alias = false;
 		bool retry = false;
 		int ret;
 		u64 req_ab = qp->req_ab[i];
@@ -8444,10 +8460,12 @@ static bool kona_icc_replay_req_votes_role(struct kona_icc_provider *qp,
 			ib = req_ib;
 		}
 
-		ret = kona_icc_send_node_votes(qp, i, ab, ib, &retry, NULL);
+		ret = kona_icc_send_node_votes(qp, i, ab, ib, &retry,
+					      &missing_alias);
 		if (ret == -EAGAIN || retry)
 			need_retry = true;
-		else if (!ret)
+		else if (!ret ||
+			 kona_icc_idle_alias_absent(ret, missing_alias, ab, ib))
 			kona_icc_clear_dirty(qp, i);
 		else
 			dev_warn_ratelimited(qp->provider.dev,
@@ -9225,7 +9243,10 @@ skip_perf_floor:
 			kona_icc_mark_dirty(qp, index);
 			kona_icc_queue_replay(qp, KONA_RETRY_DELAY_MS, "send-eagain");
 		} else if (ret == -ENODEV && missing_alias) {
-			kona_icc_mark_dirty(qp, index);
+			if (kona_icc_idle_alias_absent(ret, missing_alias, ab, ib))
+				kona_icc_clear_dirty(qp, index);
+			else
+				kona_icc_mark_dirty(qp, index);
 
 			return 0;
 		} else if (ret) {
