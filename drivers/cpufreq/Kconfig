@@ -245,6 +245,20 @@ config CPU_FREQ_GOV_ATLAS
 
 	  If in doubt, say N.
 
+config CPU_FREQ_GOV_TITAN
+	bool "'titan' cpufreq policy governor"
+	depends on CPU_FREQ && SMP
+	select CPU_FREQ_GOV_ATTR_SET
+	select IRQ_WORK
+	help
+	  TITAN is an interconnect-aware governor. It consumes memory-latency
+	  (memlat) and GPU workload (KGSL devfreq) telemetry to shape CPU
+	  frequency around the actual bottleneck (compute vs bandwidth vs GPU).
+	  It is consume-only for interconnect/GPU and never casts bandwidth or
+	  GPU votes. Optional; not a default governor.
+
+	  If in doubt, say N.
+
 comment "CPU frequency scaling drivers"
 
 config CPUFREQ_DT

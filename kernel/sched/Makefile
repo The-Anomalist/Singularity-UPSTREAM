@@ -35,6 +35,10 @@ ifneq ($(CONFIG_CPU_FREQ_GOV_ATLAS),y)
 obj-$(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) += cpufreq_schedutil.o
 endif
 obj-$(CONFIG_CPU_FREQ_GOV_ATLAS) += cpufreq_atlas.o
+# TITAN is an independent interconnect-aware governor.  It defines neither
+# schedutil_cpu_util() nor cpufreq_default_governor(), so it coexists with
+# schedutil/Atlas without disturbing their selection.
+obj-$(CONFIG_CPU_FREQ_GOV_TITAN) += cpufreq_titan.o
 obj-$(CONFIG_MEMBARRIER) += membarrier.o
 obj-$(CONFIG_CPU_ISOLATION) += isolation.o
 obj-$(CONFIG_SCHED_CORE_CTL) += core_ctl.o
