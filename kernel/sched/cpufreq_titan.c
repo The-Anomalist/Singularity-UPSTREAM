@@ -55,6 +55,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
@@ -76,6 +77,31 @@
  * this is expired and must not drive a decision (§9).
  */
 #define TITAN_TELEMETRY_STALE_NS	(300ULL * NSEC_PER_MSEC)
+
+/*
+ * DDR saturation detector debounce (§1 findings, fix design §2).
+ * Bounded internal constants, NOT sysfs tunables: saturation is a
+ * property of one physical DDR domain (global), while tunables are
+ * per-policy on this platform, and the state machine runs in the
+ * global tracepoint probe, which cannot reach per-policy tunables.
+ * Precedent: TITAN_TELEMETRY_STALE_NS above and the GPU bind retry
+ * policy below.
+ *
+ * TITAN_BW_SAT_HYST_PCT: deassert band below the OPP ceiling, in
+ * percent.  At the 13732 MB/s kebab ceiling the band is 2059 MB/s
+ * (deassert below 11673), which straddles both top-rung gaps of
+ * ddr_bw_opp_table (13732-12207 = 1525, 12207-10437 = 1770;
+ * kona.dtsi:1035-1050), so oscillation between adjacent top rungs can
+ * never flap the published state.
+ *
+ * TITAN_BW_SAT_DWELL: consecutive at/above-capacity events required
+ * before the first assert (~300 ms at the verified ~100 ms monitor
+ * cadence).  The dwell counts EVENTS, not wall-clock time: the
+ * decision path polls faster than the tracepoint cadence and would
+ * complete dwell windows incorrectly (F1.2).
+ */
+#define TITAN_BW_SAT_HYST_PCT		15U
+#define TITAN_BW_SAT_DWELL		3U
 
 /* memlat_cpu_sample valid bits (include/trace/events/power.h:733-734). */
 #define TITAN_MEMLAT_VALID_INST		(1U << 0)
@@ -337,8 +363,91 @@ struct titan_bw_vote_slot {
 
 static struct titan_bw_vote_slot titan_bw_slots[TITAN_DDR_VOTE_SLOTS]
 	__read_mostly;
-static u64 titan_bw_vote_ceil __read_mostly;	/* observed vote ceiling */
-static u32 titan_bw_vote_samples __read_mostly;
+
+/*
+ * Published DDR saturation state (§1 fix design).  Written ONLY by the
+ * dev_update probe (event cadence) and the resolve work under
+ * titan_bw_lock; read by titan_bw_domain_saturated() (decision path)
+ * and the read-only observability attributes.  The all-time vote
+ * ratchet (F1.1) and the dead sample counter are removed.
+ */
+static struct {
+	u64 capacity;		/* hardware OPP ceiling, MB/s; 0 = unresolved */
+	bool asserted;		/* debounced published state */
+	u32 dwell;		/* consecutive at/above-capacity events */
+	u32 transitions;	/* published-state change count (cumulative) */
+} titan_bw_sat __read_mostly;
+
+/*
+ * One-shot OPP ceiling resolution (§1 fix design §1).  Triggered by the
+ * first DDR-class event, whose name proves the device exists; the
+ * lookup itself sleeps (OPP table mutex) so it runs in workqueue
+ * context only, never under titan_bw_lock (a raw spinlock) and never
+ * in the atomic tracepoint probe.
+ */
+#define TITAN_BW_RESOLVE_NAME_LEN	128
+static char titan_bw_resolve_name[TITAN_BW_RESOLVE_NAME_LEN];
+static struct work_struct titan_bw_resolve_work;
+static bool titan_bw_resolve_queued __read_mostly;
+
+/*
+ * DDR saturation state machine (§1 fix design §2).  Called from the
+ * dev_update probe under titan_bw_lock, on event cadence - never from
+ * the decision path (F1.2).  Threshold logic lives here and nowhere
+ * else; the decision path only consumes the published state.
+ *
+ * Assert: effective vote (max over fresh slots, §5 design) at or above
+ * capacity for TITAN_BW_SAT_DWELL consecutive events.
+ * Deassert: immediately below capacity - TITAN_BW_SAT_HYST_PCT band
+ * (includes the zero-vote pressure-release event).  The asymmetry is
+ * deliberate: under-assertion is the fail-safe direction, and pressure
+ * release emits exactly one final zero-vote event after which no
+ * further events arrive (governor_memlat.c:569), so a deassert dwell
+ * would hold the saturated state forever.
+ * Band-hold: a vote within [capacity - band, capacity) keeps the
+ * published state (anti-chatter band) but breaks the dwell streak.
+ */
+static void titan_bw_sat_state_machine(u64 now)
+{
+	u64 capacity, band, vote = 0;
+	unsigned int i;
+
+	capacity = titan_bw_sat.capacity;
+	if (!capacity)
+		return;		/* unresolved: never claim (§9) */
+
+	band = mult_frac(capacity, TITAN_BW_SAT_HYST_PCT, 100);
+
+	/* Effective vote: max over fresh slots (§5 design).  The event
+	 * that triggered this call just refreshed one slot.
+	 */
+	for (i = 0; i < TITAN_DDR_VOTE_SLOTS; i++) {
+		if (!titan_bw_slots[i].ts ||
+		    now - titan_bw_slots[i].ts > TITAN_TELEMETRY_STALE_NS)
+			continue;
+		if (titan_bw_slots[i].vote > vote)
+			vote = titan_bw_slots[i].vote;
+	}
+
+	if (vote >= capacity) {
+		if (titan_bw_sat.dwell < TITAN_BW_SAT_DWELL)
+			titan_bw_sat.dwell++;
+		if (!titan_bw_sat.asserted &&
+		    titan_bw_sat.dwell >= TITAN_BW_SAT_DWELL) {
+			titan_bw_sat.asserted = true;
+			titan_bw_sat.transitions++;
+		}
+	} else if (vote < capacity - band) {
+		titan_bw_sat.dwell = 0;
+		if (titan_bw_sat.asserted) {
+			titan_bw_sat.asserted = false;
+			titan_bw_sat.transitions++;
+		}
+	} else {
+		/* Band-hold: keep the state, break the dwell streak. */
+		titan_bw_sat.dwell = 0;
+	}
+}
 
 /*
  * DDR-class device-name filter (§5 F5.2).  Trace names come from
@@ -439,6 +548,63 @@ static void titan_memlat_dev_probe(void *data, const char *name,
 	smp_store_release(&tc->dev_meas_ts, ktime_get_ns());
 }
 
+/*
+ * Deferred OPP ceiling resolution (§1 fix design §1).  Runs in
+ * workqueue context because dev_pm_opp_find_freq_floor() takes the OPP
+ * table mutex (drivers/opp/core.c:481) and sleeps.
+ *
+ * The event name is dev_name(df->dev.parent) verbatim
+ * (governor_memlat.c:570), so a platform-bus lookup finds exactly that
+ * device; bus_find_device_by_name() takes a reference that must be
+ * released (mirrors titan_gpu_bind_workfn).  Seeding ULONG_MAX and
+ * taking the floor yields the highest *available* OPP of the device's
+ * supported_hw-filtered table, written back in place (core.c:499-500);
+ * dev_pm_opp_put() drops the reference the lookup took.  On kona both
+ * DDR types top out at 13732 MB/s (kona.dtsi:1035-1050).
+ *
+ * Fail-safe (§9): any failure leaves the cached ceiling at 0 -
+ * saturation is never claimed and TITAN runs fully util-driven.  The
+ * one-shot trigger (queued flag) means the failure is logged at most
+ * once per activation; no retry ladder (the triggering event already
+ * proved the device and its OPP table exist - devfreq_devbw.c:685-718
+ * adds the table before devfreq_add_device()).
+ */
+static void titan_bw_resolve_workfn(struct work_struct *work)
+{
+	struct device *dev;
+	struct dev_pm_opp *opp;
+	unsigned long rate = ULONG_MAX;
+	unsigned long flags;
+	u64 capacity;
+
+	dev = bus_find_device_by_name(&platform_bus_type, NULL,
+				      titan_bw_resolve_name);
+	if (!dev) {
+		pr_warn("titan: ddr lat '%s' vanished; saturation disabled\n",
+			titan_bw_resolve_name);
+		return;
+	}
+
+	opp = dev_pm_opp_find_freq_floor(dev, &rate);
+	if (IS_ERR(opp)) {
+		pr_warn("titan: OPP ceiling lookup failed for '%s' (%ld); saturation disabled\n",
+			titan_bw_resolve_name, PTR_ERR(opp));
+		put_device(dev);
+		return;
+	}
+
+	capacity = rate;
+	dev_pm_opp_put(opp);
+	put_device(dev);
+
+	raw_spin_lock_irqsave(&titan_bw_lock, flags);
+	if (!titan_bw_sat.capacity) {
+		titan_bw_sat.capacity = capacity;
+		pr_info("titan: DDR capacity ceiling %llu MB/s\n", capacity);
+	}
+	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
+}
+
 static void titan_memlat_dev_update_probe(void *data, const char *name,
 					  unsigned int dev_id,
 					  unsigned long inst,
@@ -448,24 +614,45 @@ static void titan_memlat_dev_update_probe(void *data, const char *name,
 {
 	unsigned int slot;
 	unsigned long flags;
+	u64 now;
+	bool queue_resolve;
 
 	/*
 	 * §5 F5.1: DDR class only.  L3 (Hz) and LLCC votes live in
 	 * incompatible numeric domains; letting them into this slot would
-	 * poison the vote >= ceiling saturation logic.
+	 * poison the saturation logic.
 	 */
 	if (!titan_is_ddr_dev_name(name))
 		return;
 
 	slot = titan_ddr_vote_slot(name);
+	now = ktime_get_ns();
+	queue_resolve = false;
 
 	raw_spin_lock_irqsave(&titan_bw_lock, flags);
 	titan_bw_slots[slot].vote = vote;
-	titan_bw_slots[slot].ts = ktime_get_ns();
-	if (vote > titan_bw_vote_ceil)
-		titan_bw_vote_ceil = vote;
-	titan_bw_vote_samples++;
+	titan_bw_slots[slot].ts = now;
+
+	/*
+	 * One-shot ceiling-resolution trigger (§1 fix design §1): this
+	 * event proves the device and its supported_hw-filtered OPP table
+	 * exist, so hand its name to the deferred resolver.  Bounded name
+	 * copy; a truncated name simply fails the lookup (fail-safe).  The
+	 * lookup itself must NOT run here: the probe is atomic and the OPP
+	 * API sleeps.
+	 */
+	if (!titan_bw_sat.capacity && !titan_bw_resolve_queued) {
+		titan_bw_resolve_queued = true;
+		snprintf(titan_bw_resolve_name,
+			 sizeof(titan_bw_resolve_name), "%s", name);
+		queue_resolve = true;
+	}
+
+	titan_bw_sat_state_machine(now);
 	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
+
+	if (queue_resolve)
+		queue_work(system_unbound_wq, &titan_bw_resolve_work);
 }
 
 /*
@@ -490,6 +677,16 @@ static int titan_telemetry_get(void)
 	mutex_lock(&titan_telemetry_lock);
 
 	if (!titan_telemetry_active) {
+		/*
+		 * Saturation detector lifecycle (§1): fresh state and a
+		 * freshly initialized one-shot resolve work.  Re-init is
+		 * safe because put() always cancels the work (sync) before
+		 * the user count reaches zero again - same pattern as the
+		 * GPU bind work (titan_gpu_get).
+		 */
+		INIT_WORK(&titan_bw_resolve_work, titan_bw_resolve_workfn);
+		titan_bw_resolve_queued = false;
+
 		ret = register_trace_memlat_cpu_sample(titan_memlat_cpu_probe,
 						       NULL);
 		if (ret)
@@ -525,12 +722,43 @@ static void titan_telemetry_put(void)
 	mutex_lock(&titan_telemetry_lock);
 
 	if (titan_telemetry_active && --titan_telemetry_users == 0) {
+		unsigned long flags;
+
 		unregister_trace_memlat_dev_update(titan_memlat_dev_update_probe,
 						   NULL);
 		unregister_trace_memlat_dev_meas(titan_memlat_dev_probe, NULL);
 		unregister_trace_memlat_cpu_sample(titan_memlat_cpu_probe,
 						   NULL);
 		titan_telemetry_active = false;
+
+		/*
+		 * Drain the saturation detector (§1).  The unregister
+		 * calls above only publish the new probe list: a probe
+		 * already past its static-key check on another CPU can
+		 * still complete (release_probes() frees via
+		 * call_rcu_sched, kernel/tracepoint.c:110 - no grace
+		 * period is waited inside unregister_trace_*()).  The
+		 * probe body runs inside the call site's
+		 * preempt_disable_notrace() region, so
+		 * tracepoint_synchronize_unregister() (SRCU for rcuidle
+		 * callers + synchronize_sched) guarantees no probe is
+		 * in flight above before cancel_work_sync() drains the
+		 * resolve work - otherwise a late probe could re-arm the
+		 * work after the cancel.  Reset the transient detector
+		 * state so the next activation re-resolves from scratch -
+		 * a stale ceiling must never survive a governor switch.
+		 * The cumulative transitions counter is kept (sysfs
+		 * monotonic-counter convention, like the stat_* attrs).
+		 */
+		tracepoint_synchronize_unregister();
+		cancel_work_sync(&titan_bw_resolve_work);
+		raw_spin_lock_irqsave(&titan_bw_lock, flags);
+		titan_bw_sat.capacity = 0;
+		titan_bw_sat.asserted = false;
+		titan_bw_sat.dwell = 0;
+		memset(titan_bw_slots, 0, sizeof(titan_bw_slots));
+		raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
+		titan_bw_resolve_queued = false;
 	}
 
 	mutex_unlock(&titan_telemetry_lock);
@@ -884,45 +1112,63 @@ static enum titan_ipi_level titan_classify_ipi(const struct titan_tunables *tun,
 }
 
 /*
- * BW vote-domain saturation (§6.2 IPI_HIGH branch).
+ * BW vote-domain saturation (§6.2 IPI_HIGH branch; §1 findings).
  *
- * memlat_dev_update carries the DDR-class votes (governor_memlat.c:569-576;
- * §5 findings: per-device slots, DDR class only - L3/LLCC votes live in
- * incompatible numeric domains and are filtered out at the probe).  The
- * observed vote ceiling is the platform's demonstrated maximum DDR request;
- * a fresh effective vote (max over fresh slots) equal to that ceiling means
- * the interconnect domain is saturated and CPU frequency cannot relieve it.
- * Derived purely from measured votes - no percentage constant, no assumption
- * about the DDR OPP table (which TITAN never accesses).
+ * Capacity source: the hardware-filtered OPP ceiling of the DDR lat
+ * target, resolved once per activation from the first DDR-class
+ * memlat_dev_update event (titan_bw_resolve_workfn).  Read-only OPP
+ * access through dev_pm_opp_find_freq_floor() replaces the removed
+ * all-time vote ratchet (F1.1: it conflated "largest vote ever seen"
+ * with "hardware capacity" and was path-dependent).
  *
- * Fail-safe (§9): no fresh DDR vote seen, a zero vote (pressure released),
- * or no observed ceiling all report "not saturated" - TITAN never claims
- * saturation from missing or stale telemetry.  A DTS-pinned devbw target
- * (governor="performance") reports a constant maximal vote; that is a
- * legitimately saturated domain and TITAN's R2 handling applies by design
- * (audit 02 open question).
+ * Debounce: the state machine (titan_bw_sat_state_machine) runs in the
+ * tracepoint probe on event cadence - the decision path polls faster
+ * than the ~100 ms tracepoint cadence and must not advance detector
+ * state (F1.2).  This reader only consumes the published state under
+ * titan_bw_lock and re-checks slot freshness at decision time;
+ * threshold logic lives in exactly one place.
+ *
+ * Fail-safe (§9): unresolved capacity or no fresh DDR vote reports
+ * "not saturated" - TITAN never claims saturation from missing or
+ * stale telemetry.  On stock configurations the memlat vote is
+ * structurally capped below the OPP ceiling (findings-01 structural
+ * gap note), so under-assertion is the expected steady state and the
+ * util-driven R2 path remains fully functional with zero saturation
+ * events.  A DTS-pinned devbw target (governor="performance") reports
+ * a constant maximal vote; that is a legitimately saturated domain and
+ * TITAN's R2 handling applies by design (audit 02 open question).
  */
 static bool titan_bw_domain_saturated(u64 now)
 {
 	unsigned long flags;
-	u64 vote = 0, ceil;
-	unsigned int i;
+	bool saturated;
 
 	raw_spin_lock_irqsave(&titan_bw_lock, flags);
-	ceil = titan_bw_vote_ceil;
-	for (i = 0; i < TITAN_DDR_VOTE_SLOTS; i++) {
-		if (!titan_bw_slots[i].ts ||
-		    now - titan_bw_slots[i].ts > TITAN_TELEMETRY_STALE_NS)
-			continue;
-		if (titan_bw_slots[i].vote > vote)
-			vote = titan_bw_slots[i].vote;
+	saturated = titan_bw_sat.asserted && titan_bw_sat.capacity;
+	if (saturated) {
+		/*
+		 * Freshness re-check at decision time (§5): if every slot
+		 * has gone stale since the last event, the published state
+		 * describes a past observation - report not saturated.
+		 * The state machine deasserts on the next event; this
+		 * guard covers the silent-telemetry window.
+		 */
+		unsigned int i;
+		bool fresh = false;
+
+		for (i = 0; i < TITAN_DDR_VOTE_SLOTS; i++) {
+			if (titan_bw_slots[i].ts &&
+			    now - titan_bw_slots[i].ts <=
+				TITAN_TELEMETRY_STALE_NS) {
+				fresh = true;
+				break;
+			}
+		}
+		saturated = fresh;
 	}
 	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
 
-	if (!vote || !ceil)
-		return false;
-
-	return (vote >= ceil);
+	return saturated;
 }
 
 /*
@@ -2025,6 +2271,49 @@ static ssize_t gpu_bound_show(struct gov_attr_set *attr_set, char *buf)
 	return scnprintf(buf, PAGE_SIZE, "%u\n", bound);
 }
 
+/*
+ * DDR saturation observability (§1 fix design §3): global detector
+ * state, not per-policy sums - mirrors gpu_bound's global scope.
+ * Read-only; the state machine (probe cadence, under titan_bw_lock)
+ * and the resolve work own all writes.
+ */
+static ssize_t ddr_capacity_show(struct gov_attr_set *attr_set, char *buf)
+{
+	u64 capacity;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&titan_bw_lock, flags);
+	capacity = titan_bw_sat.capacity;
+	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
+
+	return scnprintf(buf, PAGE_SIZE, "%llu\n", capacity);
+}
+
+static ssize_t ddr_sat_active_show(struct gov_attr_set *attr_set, char *buf)
+{
+	bool asserted;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&titan_bw_lock, flags);
+	asserted = titan_bw_sat.asserted;
+	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", asserted);
+}
+
+static ssize_t ddr_sat_transitions_show(struct gov_attr_set *attr_set,
+					char *buf)
+{
+	u32 transitions;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&titan_bw_lock, flags);
+	transitions = titan_bw_sat.transitions;
+	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", transitions);
+}
+
 /* Tunable attributes (read/write). */
 static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
 static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
@@ -2059,6 +2348,10 @@ static struct governor_attr stat_gpu_modifier = __ATTR_RO(stat_gpu_modifier);
 static struct governor_attr memlat_last_ts = __ATTR_RO(memlat_last_ts);
 static struct governor_attr gpu_last_ts = __ATTR_RO(gpu_last_ts);
 static struct governor_attr gpu_bound = __ATTR_RO(gpu_bound);
+static struct governor_attr ddr_capacity = __ATTR_RO(ddr_capacity);
+static struct governor_attr ddr_sat_active = __ATTR_RO(ddr_sat_active);
+static struct governor_attr ddr_sat_transitions =
+	__ATTR_RO(ddr_sat_transitions);
 
 /*
  * governor_attr release fn + kobj_type: mirrors Atlas
@@ -2104,6 +2397,9 @@ static struct attribute *titan_attributes[] = {
 	&memlat_last_ts.attr,
 	&gpu_last_ts.attr,
 	&gpu_bound.attr,
+	&ddr_capacity.attr,
+	&ddr_sat_active.attr,
+	&ddr_sat_transitions.attr,
 	NULL
 };
 
