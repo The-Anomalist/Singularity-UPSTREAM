@@ -56,6 +56,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 #include <linux/msm_adreno_devfreq.h>
 
@@ -280,7 +281,8 @@ static unsigned int titan_stale_ns;
  * allocate, never retain the `name` pointer (the tracepoint core may free it
  * right after the probe returns).
  *
- * Cache layout (re-verified against the emitters):
+ * Cache layout (re-verified against the emitters; §5 findings:
+ * hardening/findings-05-telemetry-consistency.md):
  *   - memlat_cpu_sample -> per-CPU cache in struct titan_cpu.  Remote write
  *     via per_cpu(); payload is published before a release-stored timestamp
  *     so a reader that acquire-loads a fresh timestamp observes a consistent
@@ -289,24 +291,85 @@ static unsigned int titan_stale_ns;
  *     name, this tracepoint is emitted per monitored core
  *     (governor_memlat.c:435-441) with dev_id == Linux CPU number
  *     (arm-memlat-mon.c:400/482/1095); the decision path aggregates over the
- *     policy's own CPUs, so no fan-out list is required.
- *   - memlat_dev_update -> one global slot.  The authoritative DDR vote is
- *     platform-level (single memlat devfreq device; governor_memlat.c:569-
- *     576) and may legitimately be 0 (pressure released).
+ *     policy's own CPUs, so no fan-out list is required.  Consumed for the
+ *     DDR class only (titan_is_ddr_dev_name()): L3/LLCC measurements
+ *     describe those bandwidth domains, not the CPU-frequency question.
+ *   - memlat_dev_update -> per-device DDR vote slots.  The platform has
+ *     three devfreq vote classes with incompatible numeric domains (L3 in
+ *     Hz; LLCC and DDR in MHZ_TO_MBPS bandwidth numbers - the opp-hz cells
+ *     hold bandwidth, not frequency), so only the DDR class enters TITAN's
+ *     slot, and the cpu0/cpu4 DDR voters of the shared bus get separate
+ *     slots (effective vote = max over fresh slots; see titan_bw_slots[]).
+ *     A vote may legitimately be 0 (pressure released).
  */
 
 /*
- * DDR vote block (memlat_dev_update).  A raw spinlock keeps vote/ceiling/
- * sample-count consistent for readers.  It is taken with irqsave at every
- * site so lockdep sees one irq-safe usage; the decision path may hold it
- * while holding update_lock (also irqsave) - consistent order, no nesting
- * cycle (probes never take update_lock).
+ * DDR vote block (memlat_dev_update).  A raw spinlock keeps the slot table,
+ * ceiling and sample count consistent for readers.  It is taken with irqsave
+ * at every site so lockdep sees one irq-safe usage; the decision path may
+ * hold it while holding update_lock (also irqsave) - consistent order, no
+ * nesting cycle (probes never take update_lock).
+ *
+ * Slot table (§5 F5.1/F5.3): the L3, LLCC and DDR devfreq classes carry
+ * vote values in incompatible numeric domains - L3 votes are frequencies in
+ * Hz (~9e8-1.6e9), LLCC and DDR votes are MHZ_TO_MBPS bandwidth numbers
+ * (the opp-hz cells of the BW_OPP_ENTRY* macros hold bandwidth, not
+ * frequency).  An unfiltered slot lets one L3 vote poison the DDR
+ * saturation signal, so the probe filters by device-name substring and
+ * stores DDR-class votes here only.  The cpu0 and cpu4 devbw-ddr target
+ * nodes vote on the same physical DDR bus: separate slots, effective vote
+ * = max over FRESH slots (never a sum - same domain, sum double-counts;
+ * never last-write - one cluster's zero-transition emission would mask the
+ * other cluster's live demand).  Slot 2 is a catch-all so a future DT
+ * rename that still matches the class filter stays in the correct unit
+ * domain instead of being dropped or mixed.  Per-slot timestamps let a
+ * frozen slot age out independently instead of holding the effective vote
+ * hostage.
  */
 static DEFINE_RAW_SPINLOCK(titan_bw_lock);
-static u64 titan_bw_vote __read_mostly;		/* authoritative vote, kHz */
+
+#define TITAN_DDR_VOTE_SLOTS	3
+
+struct titan_bw_vote_slot {
+	u64 vote;		/* last DDR-class vote of this device */
+	u64 ts;			/* emission time, ktime_get_ns() domain */
+};
+
+static struct titan_bw_vote_slot titan_bw_slots[TITAN_DDR_VOTE_SLOTS]
+	__read_mostly;
 static u64 titan_bw_vote_ceil __read_mostly;	/* observed vote ceiling */
 static u32 titan_bw_vote_samples __read_mostly;
-static u64 titan_bw_update_ts __read_mostly;
+
+/*
+ * DDR-class device-name filter (§5 F5.2).  Trace names come from
+ * dev_name(df->dev.parent) and are built by of_device_make_bus_id()
+ * (drivers/of/platform.c:81-106), so they carry variable prefixes (bare
+ * node name, %llx.%pOFn unit-address form, or parent:-prefixed forms).
+ * Matching must therefore be substring based.  "llcc-ddr-lat" uniquely
+ * identifies the two qcom,devbw-ddr target nodes of this platform; bare
+ * "ddr-lat" must NOT be used - it also matches qcom,cpu4-cpu-ddr-latfloor,
+ * a different domain.
+ */
+static bool titan_is_ddr_dev_name(const char *name)
+{
+	return name && strstr(name, "llcc-ddr-lat") != NULL;
+}
+
+/*
+ * Map a DDR-class name to its vote slot: 0 = cpu0-cluster voter,
+ * 1 = cpu4-cluster voter, 2 = catch-all for any other name matching the
+ * class filter.  The dev_update dev_id is the latmon core id whose
+ * measurement peaked, NOT the devfreq device (governor_memlat.c:569-576),
+ * so the name is the only device identity in the event.
+ */
+static unsigned int titan_ddr_vote_slot(const char *name)
+{
+	if (strstr(name, "cpu0-llcc-ddr-lat"))
+		return 0;
+	if (strstr(name, "cpu4-llcc-ddr-lat"))
+		return 1;
+	return 2;
+}
 
 static void titan_memlat_cpu_probe(void *data, unsigned int cpu,
 				   unsigned long inst, unsigned long cycles,
@@ -338,6 +401,18 @@ static void titan_memlat_dev_probe(void *data, const char *name,
 {
 	struct titan_cpu *tc;
 
+	/*
+	 * §5 F5.6: consume only the DDR class into the per-CPU stall/wb/ratio
+	 * cache.  If memlat governors are attached to more than one class
+	 * (e.g. L3 and DDR target devices), emissions for the same CPU from
+	 * different devices would otherwise overwrite each other and the damp
+	 * ring / IPI classification would consume an incoherent mix of
+	 * domains.  L3/LLCC stall semantics belong to those bandwidth domains,
+	 * not to CPU-frequency decisions.
+	 */
+	if (!titan_is_ddr_dev_name(name))
+		return;
+
 	if (dev_id >= nr_cpu_ids)
 		return;
 
@@ -346,7 +421,17 @@ static void titan_memlat_dev_probe(void *data, const char *name,
 	/* stall/wb are advisory percentages; clamp defensively (§9). */
 	tc->dev_stall_pct = min_t(u32, stall, TITAN_PCT_MAX);
 	tc->dev_wb_pct = min_t(u32, wb, TITAN_PCT_MAX);
-	tc->dev_ratio = ratio;
+	/*
+	 * §5 F5.4: governor_memlat.c:415-419 leaves ratio as the RAW inst_count
+	 * when mem_count == 0 - semantically meaningless and astronomically
+	 * large.  The mem field is in-payload evidence of exactly that
+	 * condition (mem == core_stats[].mem_count, the divisor).  Store the
+	 * established "no information" sentinel so the min-aggregation in
+	 * titan_next_freq() ignores it; storing 0 would pin the IPI
+	 * classification at max pressure (ratio <= ceil reads as memory-
+	 * intensive).
+	 */
+	tc->dev_ratio = mem ? ratio : U32_MAX;
 	/* Release after the payload: readers acquire this timestamp first
 	 * (titan_next_freq(), safety timer), so a fresh ts orders the
 	 * stall/wb/ratio values above.
@@ -361,11 +446,22 @@ static void titan_memlat_dev_update_probe(void *data, const char *name,
 					  unsigned long freq,
 					  unsigned long vote)
 {
+	unsigned int slot;
 	unsigned long flags;
 
+	/*
+	 * §5 F5.1: DDR class only.  L3 (Hz) and LLCC votes live in
+	 * incompatible numeric domains; letting them into this slot would
+	 * poison the vote >= ceiling saturation logic.
+	 */
+	if (!titan_is_ddr_dev_name(name))
+		return;
+
+	slot = titan_ddr_vote_slot(name);
+
 	raw_spin_lock_irqsave(&titan_bw_lock, flags);
-	titan_bw_vote = vote;
-	titan_bw_update_ts = ktime_get_ns();
+	titan_bw_slots[slot].vote = vote;
+	titan_bw_slots[slot].ts = ktime_get_ns();
 	if (vote > titan_bw_vote_ceil)
 		titan_bw_vote_ceil = vote;
 	titan_bw_vote_samples++;
@@ -790,42 +886,43 @@ static enum titan_ipi_level titan_classify_ipi(const struct titan_tunables *tun,
 /*
  * BW vote-domain saturation (§6.2 IPI_HIGH branch).
  *
- * memlat_dev_update carries the authoritative DDR vote (kHz) for the
- * single memlat devfreq device (governor_memlat.c:569-576).  The
- * observed vote ceiling is the platform's demonstrated maximum DDR
- * request; a current vote equal to that ceiling means the interconnect
- * domain is saturated and CPU frequency cannot relieve it.  Derived
- * purely from measured votes - no percentage constant, no assumption
+ * memlat_dev_update carries the DDR-class votes (governor_memlat.c:569-576;
+ * §5 findings: per-device slots, DDR class only - L3/LLCC votes live in
+ * incompatible numeric domains and are filtered out at the probe).  The
+ * observed vote ceiling is the platform's demonstrated maximum DDR request;
+ * a fresh effective vote (max over fresh slots) equal to that ceiling means
+ * the interconnect domain is saturated and CPU frequency cannot relieve it.
+ * Derived purely from measured votes - no percentage constant, no assumption
  * about the DDR OPP table (which TITAN never accesses).
  *
- * Fail-safe (§9): no vote seen, a zero vote (pressure released), or a
- * stale vote block all report "not saturated" - TITAN never claims
- * saturation from missing or stale telemetry.  A DTS-pinned devbw
- * target (governor="performance") reports a constant maximal vote;
- * that is a legitimately saturated domain and TITAN's R2 handling
- * applies by design (audit 02 open question).
+ * Fail-safe (§9): no fresh DDR vote seen, a zero vote (pressure released),
+ * or no observed ceiling all report "not saturated" - TITAN never claims
+ * saturation from missing or stale telemetry.  A DTS-pinned devbw target
+ * (governor="performance") reports a constant maximal vote; that is a
+ * legitimately saturated domain and TITAN's R2 handling applies by design
+ * (audit 02 open question).
  */
 static bool titan_bw_domain_saturated(u64 now)
 {
 	unsigned long flags;
-	u64 vote, ceil, ts;
-	bool saturated;
+	u64 vote = 0, ceil;
+	unsigned int i;
 
 	raw_spin_lock_irqsave(&titan_bw_lock, flags);
-	vote = titan_bw_vote;
 	ceil = titan_bw_vote_ceil;
-	ts = titan_bw_update_ts;
+	for (i = 0; i < TITAN_DDR_VOTE_SLOTS; i++) {
+		if (!titan_bw_slots[i].ts ||
+		    now - titan_bw_slots[i].ts > TITAN_TELEMETRY_STALE_NS)
+			continue;
+		if (titan_bw_slots[i].vote > vote)
+			vote = titan_bw_slots[i].vote;
+	}
 	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
 
-	if (!vote || !ts)
+	if (!vote || !ceil)
 		return false;
 
-	if (now - ts > TITAN_TELEMETRY_STALE_NS)
-		return false;
-
-	saturated = (vote >= ceil);
-
-	return saturated;
+	return (vote >= ceil);
 }
 
 /*
