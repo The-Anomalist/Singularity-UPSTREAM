@@ -244,7 +244,6 @@ struct titan_policy {
 
 	/* Safety-net re-evaluation timer (§5). */
 	struct hrtimer		safety_timer;
-	bool			timer_armed;
 
 	/*
 	 * Input stamps of the most recent decision, consumed by the safety
@@ -676,8 +675,11 @@ static void titan_memlat_dev_update_probe(void *data, const char *name,
  * Telemetry registration is refcounted across policies: the probes are
  * global, governor activity is per-policy.  The first start() registers, the
  * last stop() unregisters (§10.5) - no callback dispatch while no policy
- * runs TITAN, no dangling callbacks afterwards.  4.19 tracepoint unregister
- * is SRCU-synchronized, so after put() returns no probe can be running.
+ * runs TITAN, no dangling callbacks afterwards.  The 4.19 unregister calls
+ * only publish the new probe list; the drain is the explicit
+ * tracepoint_synchronize_unregister() inside titan_telemetry_put() (the
+ * tracepoint.h contract requires it between the last unregistration and
+ * the end of use), so after put() returns no probe can be running.
  *
  * A nonzero register return (e.g. -ENOSYS when CONFIG_TRACEPOINTS is off,
  * tracepoint.h:308-330) is NOT fatal: TITAN then runs without memlat
@@ -950,6 +952,21 @@ static void titan_gpu_bind_workfn(struct work_struct *work)
 
 	mutex_lock(&titan_gpu_lock);
 
+	/*
+	 * Idempotence guard (F7-d): a concurrent titan_gpu_get() can
+	 * re-queue this work while a previous binding is still live (the
+	 * racing titan_gpu_put() has not torn it down yet).  Re-adding the
+	 * notifier would hit notifier_chain_register()'s double-register
+	 * WARN (notifier.c:24-27) and leak the device reference by
+	 * overwriting titan_gpu.dev.  Drop the probe reference instead.
+	 */
+	if (titan_gpu.bound) {
+		if (dev)
+			put_device(dev);
+		mutex_unlock(&titan_gpu_lock);
+		return;
+	}
+
 	if (dev && kgsl_devfreq_add_notifier(dev, &titan_gpu.nb) == 0) {
 		titan_gpu.dev = dev;		/* ownership transferred */
 		titan_gpu.bound = true;
@@ -962,8 +979,10 @@ static void titan_gpu_bind_workfn(struct work_struct *work)
 	/*
 	 * Bounded retry while a user is active and the device is not up yet
 	 * (add_notifier -ENODEV means kgsl probe has not set drvdata).  The
-	 * re-queue happens under the lock, and the user count is checked,
-	 * so a concurrent titan_gpu_put() cancel is always effective.
+	 * re-queue happens under the lock and checks the user count; a
+	 * concurrent titan_gpu_put() cancel that catches this re-queue is
+	 * repaired by titan_gpu_put()'s re-arm path (F7-d), so a new user
+	 * that re-activates the block never loses its bind attempt.
 	 */
 	retry = !titan_gpu.bound && titan_gpu.users &&
 		titan_gpu.bind_retries < TITAN_GPU_BIND_MAX_RETRIES;
@@ -989,15 +1008,20 @@ static void titan_gpu_get(void)
 		titan_gpu.nb.notifier_call = titan_gpu_notifier_cb;
 		titan_gpu.bind_retries = 0;
 		/*
-		 * The work is always cancelled (sync) before the user count
-		 * reaches zero again, so re-initializing here is safe and
-		 * covers re-activation after a full teardown.  The first
-		 * attempt runs promptly (delay 0); retries are delayed.
-		 * queue_delayed_work() on a pending work is a no-op, so
-		 * concurrent policy starts never duplicate the bind.
+		 * The bind work is initialized once at module registration
+		 * (titan_register) and never re-initialized: a re-init on
+		 * 0 -> 1 could race a concurrent titan_gpu_put() cancel
+		 * that has not drained a pending retry work yet, and
+		 * re-initializing a work still linked in a pool worklist
+		 * is contractually invalid (INIT_LIST_HEAD,
+		 * workqueue.h:243-253).  queue_delayed_work() alone is
+		 * safe in every work state (no-op on pending, re-run on
+		 * running - workfn is idempotent), so plain queueing is
+		 * sufficient to (re-)arm the bind for this user.  The
+		 * first attempt runs promptly (delay 0); retries are
+		 * delayed.  Concurrent policy starts never duplicate the
+		 * bind: only the 0 -> 1 transition queues here.
 		 */
-		INIT_DEFERRABLE_WORK(&titan_gpu.bind_work,
-				     titan_gpu_bind_workfn);
 		queue_delayed_work(system_unbound_wq, &titan_gpu.bind_work,
 				   0);
 	}
@@ -1016,11 +1040,8 @@ static void titan_gpu_put(void)
 
 	/*
 	 * Last user gone: cancel any pending bind first (this also waits
-	 * for a running bind_workfn to finish), then tear the binding down
-	 * under the lock, re-checking the user count - a concurrent
-	 * titan_gpu_get() may have re-activated the block in the window
-	 * between unlock and re-lock, in which case the live binding is
-	 * simply inherited by the new user.
+	 * for a running bind_workfn to finish), then decide under the
+	 * lock, re-checking the user count.
 	 */
 	cancel_delayed_work_sync(&titan_gpu.bind_work);
 
@@ -1036,6 +1057,25 @@ static void titan_gpu_put(void)
 		titan_gpu.bind_retries = 0;
 		titan_gpu.last_submit_ts = 0;
 		titan_gpu.last_retire_ts = 0;
+	} else if (!titan_gpu.bound) {
+		/*
+		 * F7-d repair: a concurrent titan_gpu_get() re-activated
+		 * the block (users 0 -> 1) in the window between the
+		 * unlock above and this re-lock.  Its fresh queue may
+		 * have been eaten by the cancel - cancel_delayed_work_sync()
+		 * cancels whatever is pending at that moment, including a
+		 * bind the new user just queued - which would leave the
+		 * new user with no bind attempt and no way to re-trigger
+		 * one (the retry chain lives inside workfn, which never
+		 * runs).  Re-arm here: the cancel drained the work, so
+		 * the queue is clean, and queue_delayed_work() on pending
+		 * work is a no-op, so this can never double-bind.  If
+		 * bound is true instead, the live binding is inherited by
+		 * the new user and there is nothing to do (workfn's bound
+		 * guard makes any stray re-run harmless).
+		 */
+		queue_delayed_work(system_unbound_wq, &titan_gpu.bind_work,
+				   0);
 	}
 	mutex_unlock(&titan_gpu_lock);
 }
@@ -2792,12 +2832,29 @@ static void titan_exit(struct cpufreq_policy *policy)
 
 	mutex_lock(&global_tunables_lock);
 
+	/*
+	 * Save BEFORE put() (F7-e): gov_attr_set_put() drops the last
+	 * reference and kobject_put() frees the tunables synchronously in
+	 * this tree (CONFIG_DEBUG_KOBJECT_RELEASE is not set, so the
+	 * release runs inline: attr_set.c:69-83), and
+	 * titan_tunables_save() reads a dozen tunable fields.  Saving
+	 * after put() is a use-after-free whose garbage would be copied
+	 * into the per-CPU cached_tunables and restored into the next
+	 * TITAN instance (titan_init() -> titan_tunables_restore()).
+	 * Atlas carries the same latent ordering
+	 * (cpufreq_atlas.c:1685-1690); out of scope here.
+	 *
+	 * Unconditional save is behavior-preserving: save() no-ops when
+	 * !have_governor_per_policy(), and in per-policy mode this policy
+	 * is the attr_set's only user (usage_count == 1 before put), so
+	 * the old "save when the last user leaves" gate always fired.
+	 */
+	titan_tunables_save(policy, tunables);
+
 	count = gov_attr_set_put(&tunables->attr_set, &tp->tunables_hook);
 	policy->governor_data = NULL;
-	if (!count) {
-		titan_tunables_save(policy, tunables);
+	if (!count)
 		titan_clear_global_tunables();
-	}
 
 	mutex_unlock(&global_tunables_lock);
 
@@ -2879,7 +2936,6 @@ static int titan_start(struct cpufreq_policy *policy)
 	tp->safety_timer.function = titan_safety_timer_fn;
 	hrtimer_start(&tp->safety_timer,
 		      ns_to_ktime(TITAN_SAFETY_PERIOD_NS), HRTIMER_MODE_REL);
-	tp->timer_armed = true;
 
 	return 0;
 }
@@ -2909,12 +2965,17 @@ static void titan_stop(struct cpufreq_policy *policy)
 	 * path can run anymore.
 	 */
 	hrtimer_cancel(&tp->safety_timer);
-	tp->timer_armed = false;
 
 	/*
-	 * Telemetry probes and the GPU notifier are both SRCU-synchronized
-	 * on unregister (4.19), so after these return no probe/callback can
-	 * be in flight.  titan_work() consumes neither: it only pushes an
+	 * Telemetry: the unregister calls only publish the new probe list;
+	 * titan_telemetry_put() drains in-flight probes with an explicit
+	 * tracepoint_synchronize_unregister() before returning (4.19
+	 * unregister_trace_*() waits no grace period itself).  GPU: kgsl's
+	 * notifier chain is SRCU (kgsl_pwrscale.c:1235) and
+	 * srcu_notifier_chain_unregister() ends with synchronize_srcu()
+	 * (notifier.c:455-473), so the del_notifier inside titan_gpu_put()
+	 * is the drain itself.  After both return, no probe/callback can be
+	 * in flight.  titan_work() consumes neither: it only pushes an
 	 * already-decided target, so draining the slow path below is
 	 * order-independent with respect to the teardowns above.
 	 */
@@ -2925,6 +2986,18 @@ static void titan_stop(struct cpufreq_policy *policy)
 		irq_work_sync(&tp->irq_work);
 		kthread_cancel_work_sync(&tp->work);
 	}
+
+	/*
+	 * Defensive (F7-c): drop the per-CPU back-pointers now that every
+	 * consumer is quiesced - hooks removed and drained, timer
+	 * cancelled, telemetry/GPU torn down, slow path drained (none of
+	 * those read tc->titan_policy anyway).  start() memsets the caches
+	 * on re-init, so nothing needs the old values; clearing them
+	 * removes the dangling-pointer class outright instead of relying on
+	 * reader-quiescence reasoning for future code.
+	 */
+	for_each_cpu(cpu, policy->cpus)
+		per_cpu(titan_cpu, cpu).titan_policy = NULL;
 }
 
 static struct cpufreq_governor titan_gov = {
@@ -2940,6 +3013,16 @@ static struct cpufreq_governor titan_gov = {
 
 static int __init titan_register(void)
 {
+	/*
+	 * One-time bind-work initialization (F7-d): the work is never
+	 * re-initialized afterwards (titan_gpu_get() only queues it), so
+	 * it must be live before the governor becomes selectable.  fs_initcall
+	 * runs long before any policy can pick TITAN, and a static
+	 * delayed_work is otherwise zeroed - queueing it uninitialized would
+	 * run a NULL func and fire an unset timer.
+	 */
+	INIT_DEFERRABLE_WORK(&titan_gpu.bind_work, titan_gpu_bind_workfn);
+
 	return cpufreq_register_governor(&titan_gov);
 }
 fs_initcall(titan_register);
