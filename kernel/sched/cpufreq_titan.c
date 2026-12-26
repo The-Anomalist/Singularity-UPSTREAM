@@ -150,10 +150,15 @@ enum titan_gpu_state {
 	TITAN_GPU_RETIRE_STALL	= 2,
 };
 
-/* One (cpu_freq, stall_pct) observation for the damping ring. */
+/* One (cpu_freq, stall_pct) observation for the damping ring, stamped
+ * with the memlat telemetry age it consumed (ts_ns = latest_dev_ts at
+ * push time, 0 = never written).  Entries expire with their telemetry:
+ * see the staleness guard in titan_damp_cap().
+ */
 struct titan_damp_entry {
 	u32 freq;
 	u32 stall_pct;
+	u64 ts_ns;
 };
 
 struct titan_tunables {
@@ -1190,6 +1195,17 @@ static bool titan_bw_domain_saturated(u64 now)
  *     not be clamped - this protects sustained-compute workloads whose
  *     stall is small and flat.
  *
+ * A third guard reconciles the ring with the telemetry staleness model
+ * (§3 findings F3.1): every entry records the memlat_dev_meas timestamp
+ * it consumed, and the cap is only consulted while ALL window entries
+ * are still fresh under the same predicate the decision path applies to
+ * live telemetry (ts && now - ts <= TITAN_TELEMETRY_STALE_NS).  A
+ * window straddling a telemetry gap is incoherent evidence - pre-gap
+ * history must never cap a decision in a new era - so any stale entry
+ * disables the cap until the window refills.  Expiry is self-healing:
+ * no era-boundary reset hook is needed, and the fail-safe direction is
+ * "do not clamp", never "suppress on dead data".
+ *
  * When the most recent raise was effective (stall decreased), or the
  * window contains no raise at all, no cap applies: TITAN keeps ramping
  * while boosts pay off.
@@ -1198,7 +1214,8 @@ static bool titan_bw_domain_saturated(u64 now)
  * safety timer), serialized by the policy's update_lock; damp_lock
  * documents and enforces that invariant and keeps lockdep clean.
  */
-static void titan_damp_push(struct titan_policy *tp, u32 freq, u32 stall_pct)
+static void titan_damp_push(struct titan_policy *tp, u32 freq, u32 stall_pct,
+			    u64 ts_ns)
 {
 	unsigned long flags;
 
@@ -1206,6 +1223,7 @@ static void titan_damp_push(struct titan_policy *tp, u32 freq, u32 stall_pct)
 
 	tp->damp_ring[tp->damp_idx].freq = freq;
 	tp->damp_ring[tp->damp_idx].stall_pct = stall_pct;
+	tp->damp_ring[tp->damp_idx].ts_ns = ts_ns;
 	tp->damp_idx = (tp->damp_idx + 1) % TITAN_DAMP_RING_SIZE;
 	if (tp->damp_count < TITAN_DAMP_RING_SIZE)
 		tp->damp_count++;
@@ -1216,10 +1234,13 @@ static void titan_damp_push(struct titan_policy *tp, u32 freq, u32 stall_pct)
 /*
  * Return the target after applying the §6.3 cap (possibly unchanged).
  * The caller compares the result against its own candidate to account
- * stat_damp_caps.
+ * stat_damp_caps.  @now is the decision-path clock read; window entries
+ * expire with their telemetry (F3.1): any entry whose memlat timestamp
+ * is no longer fresh under TITAN_TELEMETRY_STALE_NS invalidates the
+ * whole window, because a cap must never rest on pre-gap history.
  */
 static u32 titan_damp_cap(struct titan_policy *tp, u32 target,
-			  const struct titan_tunables *tun)
+			  const struct titan_tunables *tun, u64 now)
 {
 	unsigned int window, n, i, start;
 	u32 best_freq, best_stall, prev_freq, prev_stall;
@@ -1234,6 +1255,22 @@ static u32 titan_damp_cap(struct titan_policy *tp, u32 target,
 
 	n = window;
 	start = (tp->damp_idx + TITAN_DAMP_RING_SIZE - n) % TITAN_DAMP_RING_SIZE;
+
+	/*
+	 * Staleness reconciliation (§3): the identical freshness predicate
+	 * the decision path applies to live dev_meas telemetry and to the
+	 * BW vote slots.  The damp_count gate above guarantees the window
+	 * lies inside the written region of the ring, so the only way an
+	 * entry fails this check is genuine age (or ts == 0, kept total).
+	 */
+	for (i = 0; i < n; i++) {
+		u64 ts = tp->damp_ring[(start + i) % TITAN_DAMP_RING_SIZE].ts_ns;
+
+		if (!ts || now - ts > TITAN_TELEMETRY_STALE_NS) {
+			raw_spin_unlock_irqrestore(&tp->damp_lock, flags);
+			return target;
+		}
+	}
 
 	/* Lowest-stall observation in the window (ties: most recent). */
 	best_stall = tp->damp_ring[start].stall_pct;
@@ -1508,7 +1545,7 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 		if (latency_sensitive || (flags & SCHED_CPUFREQ_QOS_HINT))
 			freq = titan_step_up(policy, freq, tun->drain_boost);
 		{
-			u32 capped = titan_damp_cap(tp, freq, tun);
+			u32 capped = titan_damp_cap(tp, freq, tun, now);
 
 			if (capped < freq)
 				tp->stat_damp_caps++;
@@ -1541,12 +1578,15 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 	/*
 	 * Damping observation at the commit point (§6.3).  Only pushed with
 	 * fresh telemetry: a no-telemetry decision would record stall=0 and
-	 * evict real history.  The cap itself is only ever consulted in the
-	 * IPI_HIGH branch, which requires fresh stall data to reach - so a
-	 * cap application always coincides with current pressure.
+	 * evict real history.  The entry is stamped with the telemetry age
+	 * it consumed (latest_dev_ts) so titan_damp_cap() can expire it on
+	 * the same 300 ms boundary as live telemetry (§3 F3.1).  The cap
+	 * itself is only ever consulted in the IPI_HIGH branch, which
+	 * requires fresh stall data to reach - so a cap application always
+	 * coincides with current pressure.
 	 */
 	if (have_telemetry)
-		titan_damp_push(tp, freq, stall);
+		titan_damp_push(tp, freq, stall, latest_dev_ts);
 
 	tp->stat_decisions++;
 	switch (regime) {
