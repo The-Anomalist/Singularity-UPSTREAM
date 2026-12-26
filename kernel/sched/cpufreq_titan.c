@@ -63,9 +63,11 @@
 #include <linux/msm_adreno_devfreq.h>
 
 /*
- * TITAN_OPP_SCAN_MAX bounds the stack scan used for OPP-step arithmetic.
- * SM8250 CPU OPP tables are far below this; anything larger is simply
- * clamped (no boost is applied beyond what can be walked safely).
+ * TITAN_OPP_SCAN_MAX bounds the OPP-step-count tunables (bounded_headroom,
+ * drain_boost): a boost may advance at most this many table entries.  The
+ * table walks in titan_step_up()/titan_level_pct() themselves are O(table
+ * size) and atomic-safe (no sleeping); the SM8250 CPU OPP tables are far
+ * below this bound in any case.
  */
 #define TITAN_OPP_SCAN_MAX	32
 
@@ -1365,9 +1367,12 @@ static u32 titan_damp_cap(struct titan_policy *tp, u32 target,
  * #557/#560 (runtime_verified): Adreno-style multi-level OPP tables and
  * clamped ceilings must never produce off-by-one or out-of-table requests,
  * so every walk terminates on the CPUFREQ_TABLE_END sentinel and every
- * result is a real table frequency.  Unsorted tables disable the
- * arithmetic (input frequency / 0 returned): boosts are best-effort
- * modifiers, never a correctness requirement.
+ * result is a real table frequency.  Tables that are not sorted ascending
+ * (CPUFREQ_TABLE_UNSORTED or CPUFREQ_TABLE_SORTED_DESCENDING) disable the
+ * arithmetic (input frequency / 0 returned): a descending table would
+ * otherwise invert both helpers - step_up() would walk toward lower OPPs
+ * and level_pct() would count percentiles from the top.  Boosts are
+ * best-effort modifiers, never a correctness requirement.
  *
  * The final target is ALWAYS passed through cpufreq_driver_resolve_freq()
  * by the push path, which honours ->limits (userspace min/max, thermal
@@ -1380,7 +1385,7 @@ static unsigned int titan_step_up(struct cpufreq_policy *policy,
 	unsigned int remaining = steps;
 
 	if (!policy->freq_table || !steps || !base ||
-	    policy->freq_table_sorted == CPUFREQ_TABLE_UNSORTED)
+	    policy->freq_table_sorted != CPUFREQ_TABLE_SORTED_ASCENDING)
 		return base;
 
 	/* First valid entry at or above base (ascending tables). */
@@ -1414,7 +1419,8 @@ static unsigned int titan_level_pct(struct cpufreq_policy *policy,
 	struct cpufreq_frequency_table *pos;
 	unsigned int count, target, seen = 0;
 
-	if (!policy->freq_table || pct > TITAN_PCT_MAX)
+	if (!policy->freq_table || pct > TITAN_PCT_MAX ||
+	    policy->freq_table_sorted != CPUFREQ_TABLE_SORTED_ASCENDING)
 		return 0;
 
 	count = cpufreq_table_count_valid_entries(policy);
