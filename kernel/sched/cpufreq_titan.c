@@ -283,7 +283,6 @@ struct titan_cpu {
 	u64			last_update;
 	unsigned long		util;
 	unsigned long		max;
-	unsigned int		flags;
 
 	struct sched_walt_cpu_load walt_load;
 
@@ -1925,6 +1924,27 @@ static void titan_irq_work(struct irq_work *irq_work)
  * recomputation and push happen only on the non-CONTINUE event - Atlas
  * parity (:1005-1010).  Single-CPU policies never see CONTINUE, so one
  * hook covers both topologies.
+ *
+ * Remaining flag matrix (exhaustive for this tree: the wrapper at
+ * sched.h:2588-2591 drops every cpufreq_update_util() call lacking
+ * SCHED_CPUFREQ_WALT, so only WALT producers can reach the hook):
+ *
+ *  - SCHED_CPUFREQ_IOWAIT: unreachable.  The only setter (fair.c:5589)
+ *    passes IOWAIT without WALT and is dropped by the wrapper - the
+ *    iowait boosts in Atlas (:641) and schedutil (:526) are dead code
+ *    on this kernel.  TITAN has no IOWAIT handling to lose.
+ *  - SCHED_CPUFREQ_INTERCLUSTER_MIG (walt.c:3491, :3498): deliberately
+ *    ignored.  Atlas consumes it only to suppress its hispeed floor
+ *    during inter-cluster migration (cpufreq_atlas.c:746, :769-770);
+ *    TITAN has no hispeed/rtg util shaping (§4.3), so the flag carries
+ *    no TITAN signal.
+ *  - SCHED_CPUFREQ_QOS_HINT (walt.c:3500-3502): consumed in
+ *    titan_next_freq() as a drain_boost trigger next to the cached
+ *    rtgb_active state (:1585).
+ *  - SCHED_CPUFREQ_EARLY_DET (core.c:3933-3935): processed as an
+ *    ordinary update - a fresh tick-driven utilization signal.
+ *  - SCHED_CPUFREQ_MIGRATION: load-tracking only (fair.c:3195, :3712),
+ *    never passed to cpufreq_update_util() in this tree.
  */
 static void titan_update_util(struct update_util_data *hook, u64 time,
 			      unsigned int flags)
@@ -1943,7 +1963,6 @@ static void titan_update_util(struct update_util_data *hook, u64 time,
 	 * event is only a CONTINUE continuation.
 	 */
 	tc->util = titan_get_util(tc);
-	tc->flags = flags;
 	tc->last_update = time;
 
 	if (titan_should_update_freq(tp, time) &&
