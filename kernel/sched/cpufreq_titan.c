@@ -19,7 +19,8 @@
  *                           vote domain.
  *   R3 GPU-bound            while the Adreno GPU is active, CPU frequency is
  *                           held at a bounded "feed the GPU" level derived
- *                           from kgsl devfreq SUBMIT/RETIRE notifications.
+ *                           from kgsl devfreq notifications: SUBMIT work
+ *                           edges plus rate-limited RETIRE liveness ticks.
  *
  * All modifiers are either derived from measured telemetry or bounded,
  * sysfs-tunable OPP-step additions (index domain) - never multiplicative
@@ -144,10 +145,21 @@ enum titan_regime {
 	TITAN_REGIME_R3_GPU		= 2,
 };
 
+/*
+ * Two-state GPU model (hardening §2, findings-02).  Verified kgsl
+ * semantics: the RETIRE notification is a rate-limited liveness tick
+ * emitted only from work-coupled sources (kgsl_pwrscale.c:337-361,
+ * 5 ms KGSL_GOVERNOR_CALL_INTERVAL); SUBMIT is a throttled work edge
+ * (kgsl_pwrscale.c:228-236); IDLE is never dispatched.  The former
+ * third state (RETIRE_STALL) was removed: tick expiry at an episode
+ * end is indistinguishable from natural drain (empty drawqueue ->
+ * active_cnt 0 -> NAP cancels the tick chain), so a "CPU is not
+ * feeding the GPU fast enough" boost had no falsifiable trigger and
+ * fired +1 OPP on every GPU-idle transition.
+ */
 enum titan_gpu_state {
 	TITAN_GPU_IDLE		= 0,
 	TITAN_GPU_ACTIVE	= 1,
-	TITAN_GPU_RETIRE_STALL	= 2,
 };
 
 /* One (cpu_freq, stall_pct) observation for the damping ring, stamped
@@ -188,7 +200,6 @@ struct titan_tunables {
 	unsigned int		bounded_headroom;
 	unsigned int		drain_boost;
 	unsigned int		feed_level;
-	unsigned int		feed_boost;
 
 	/* GPU window for ACTIVE/IDLE inference. */
 	u64			gpu_active_window_ns;
@@ -814,7 +825,11 @@ struct titan_gpu {
 	/*
 	 * Event history (ktime_get_ns; 0 = never).  No derived state is
 	 * stored: classification is a pure function of these timestamps
-	 * plus the tunable window (§4.4).
+	 * plus the tunable window (§4.4).  SUBMIT stamps a throttled work
+	 * edge (kgsl_pwrscale.c:228-236); RETIRE stamps a rate-limited
+	 * liveness tick from work-coupled sources (kgsl_pwrscale.c:337-361),
+	 * NOT a drain event - the real retire path dispatches no notifier
+	 * (kgsl_pwrscale.c:240-259).  Findings-02 §1.
 	 */
 	u64			last_submit_ts;
 	u64			last_retire_ts;
@@ -830,11 +845,14 @@ static DEFINE_MUTEX(titan_gpu_lock);
 /*
  * Notifier callback: workqueue (process) context, kept to timestamp writes.
  * The timestamp stores need no lock against readers: each is a single
- * aligned u64 (atomic on arm64), and a reader observing a momentarily mixed
- * pair simply classifies with a slightly newer event - the derived state
- * can only become "more active", never harmfully inconsistent.  Never
- * sleep; the payload (struct devfreq *) belongs to KGSL lifetime and is
- * only NULL-checked here.
+ * aligned u64 (atomic on arm64, never torn).  A reader snapshotting across
+ * two writer stores can observe a momentarily mixed pair; the derivation
+ * takes a single-read snapshot so its classification is internally
+ * consistent with the snapshot it read, and the residual race (a writer
+ * landing after the snapshot) is bounded by the re-decision cadence
+ * (scheduler hook or the 100 ms safety timer).  Findings-02 F2-c.
+ * Never sleep; the payload (struct devfreq *) belongs to KGSL lifetime and
+ * is only NULL-checked here.
  */
 static int titan_gpu_notifier_cb(struct notifier_block *nb,
 				 unsigned long action, void *payload)
@@ -852,7 +870,11 @@ static int titan_gpu_notifier_cb(struct notifier_block *nb,
 		titan_gpu.last_retire_ts = now;
 		break;
 	default:
-		/* IDLE never fires (audit 03); ignore unknown actions. */
+		/*
+		 * IDLE is never dispatched by kgsl: the only notifier sites
+		 * are the RETIRE tick (kgsl_pwrscale.c:1492-1501) and the
+		 * SUBMIT work edge (:1503-1512).  Ignore unknown actions.
+		 */
 		return NOTIFY_DONE;
 	}
 
@@ -862,30 +884,42 @@ static int titan_gpu_notifier_cb(struct notifier_block *nb,
 /*
  * Pure derivation from event history (§4.4), called from decision context
  * (update_util hook, safety timer) with the tunable classification window.
+ *
+ * Both timestamps are loaded exactly once into a snapshot pair (F2-c):
+ * the notifier writes them locklessly, and a second read could straddle
+ * a writer and mix instants inside one decision.
+ *
+ * Semantics (findings-02 §1): SUBMIT stamps a throttled work edge
+ * (kgsl_pwrscale.c:228-236); RETIRE stamps a rate-limited liveness tick
+ * (<= 5 ms, kgsl_pwrscale.c:337-361) emitted only from work-coupled
+ * sources - dispatcher cycles while inflight > 0, and the 16 ms
+ * mid-frame sampler gated on state == ACTIVE plus a nonzero drawqueue
+ * context count (kgsl_pwrscale.c:392-394).  At an episode end the queue
+ * drains, active_cnt hits 0 and the NAP transition cancels the mid-frame
+ * chain, so ticks stop at the last real work.  "A tick or submit inside
+ * the window" is therefore a valid GPU-bound proxy; the window acts
+ * purely as boundary grace at flow edges (the tick period is below every
+ * legal window, so there is no discrimination inside a flow - F2-a).
+ *
+ * The former RETIRE_STALL state is gone (F2-b): tick expiry is
+ * indistinguishable from a natural episode end - real CPU starvation
+ * produces the same kgsl signal pattern (empty drawqueue -> mid-frame
+ * gate closes -> ticks stop) - so the +1 OPP "feed the GPU" boost had
+ * no falsifiable trigger and fired on every GPU-idle transition while
+ * the device was powering down.
  */
 static enum titan_gpu_state titan_gpu_derive_state(u64 now, u64 window_ns)
 {
-	u64 last_ts = max(titan_gpu.last_submit_ts, titan_gpu.last_retire_ts);
-	u64 gap;
+	u64 submit_ts = titan_gpu.last_submit_ts;
+	u64 retire_ts = titan_gpu.last_retire_ts;
+	u64 last_ts = max(submit_ts, retire_ts);
 
 	if (!last_ts)
 		return TITAN_GPU_IDLE;
 
-	gap = now - last_ts;
-
-	/* Events flowing inside the window: the GPU is actively working. */
-	if (gap <= window_ns)
+	/* Events flowing inside the window: GPU work machinery was live. */
+	if (now - last_ts <= window_ns)
 		return TITAN_GPU_ACTIVE;
-
-	/*
-	 * Latest event was a RETIRE and nothing followed within the window:
-	 * the pipeline drained without a new submit - the CPU may not be
-	 * feeding the GPU fast enough (the §6.2 feed_boost case).  Bounded
-	 * to 2x the window; beyond that the GPU is simply dormant.
-	 */
-	if (titan_gpu.last_retire_ts >= titan_gpu.last_submit_ts &&
-	    gap <= 2 * window_ns)
-		return TITAN_GPU_RETIRE_STALL;
 
 	return TITAN_GPU_IDLE;
 }
@@ -1320,7 +1354,7 @@ static u32 titan_damp_cap(struct titan_policy *tp, u32 target,
  *
  *   titan_step_up()   - advance N *valid* OPP-table entries above a
  *                       frequency (index-domain boosts: bounded_headroom,
- *                       drain_boost, feed_boost).
+ *                       drain_boost).
  *   titan_level_pct() - the frequency at the PTH valid table entry
  *                       (percent-of-table levels: feed_level,
  *                       not_a_bottleneck_level).
@@ -1559,14 +1593,6 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 		/* CPU is feeding an active GPU: cap at the feed level. */
 		level = titan_level_pct(policy, tun->feed_level);
 		if (level && freq > level) {
-			freq = level;
-			tp->stat_gpu_modifier++;
-		}
-		break;
-	case TITAN_GPU_RETIRE_STALL:
-		/* Pipeline drained: bounded boost to feed the GPU. */
-		level = titan_step_up(policy, freq, tun->feed_boost);
-		if (level != freq) {
 			freq = level;
 			tp->stat_gpu_modifier++;
 		}
@@ -2001,9 +2027,9 @@ static void titan_limits(struct cpufreq_policy *policy)
  *     on a pressure interpretation that is no longer measured.
  *
  *  2. the GPU-derived state shifting under pure event-history ageing
- *     (e.g. ACTIVE -> RETIRE_STALL -> IDLE) when kgsl emits no further
- *     events - the RETIRE tick is the only liveness signal and its
- *     expiry is invisible to the scheduler hook.
+ *     (ACTIVE -> IDLE) when kgsl emits no further events - the RETIRE
+ *     liveness tick is the only ageing signal and its expiry is
+ *     invisible to the scheduler hook.
  *
  * The callback runs in hard IRQ context, so it touches only what is
  * hard IRQ-safe here: ktime_get_ns(), the pure GPU state derivation,
@@ -2213,7 +2239,6 @@ TITAN_TUNABLE(not_a_bottleneck_level, 0, 100)
 TITAN_TUNABLE(bounded_headroom, 0, TITAN_OPP_SCAN_MAX)
 TITAN_TUNABLE(drain_boost, 0, TITAN_OPP_SCAN_MAX)
 TITAN_TUNABLE(feed_level, 0, 100)
-TITAN_TUNABLE(feed_boost, 0, TITAN_OPP_SCAN_MAX)
 TITAN_TUNABLE(damp_window, 0, TITAN_DAMP_RING_SIZE)
 
 /*
@@ -2366,7 +2391,6 @@ static struct governor_attr not_a_bottleneck_level =
 static struct governor_attr bounded_headroom = __ATTR_RW(bounded_headroom);
 static struct governor_attr drain_boost = __ATTR_RW(drain_boost);
 static struct governor_attr feed_level = __ATTR_RW(feed_level);
-static struct governor_attr feed_boost = __ATTR_RW(feed_boost);
 static struct governor_attr gpu_active_window_ns =
 	__ATTR_RW(gpu_active_window_ns);
 static struct governor_attr damp_window = __ATTR_RW(damp_window);
@@ -2418,7 +2442,6 @@ static struct attribute *titan_attributes[] = {
 	&bounded_headroom.attr,
 	&drain_boost.attr,
 	&feed_level.attr,
-	&feed_boost.attr,
 	&gpu_active_window_ns.attr,
 	&damp_window.attr,
 	&stat_decisions.attr,
@@ -2501,7 +2524,6 @@ static void titan_tunables_save(struct cpufreq_policy *policy,
 	cached->bounded_headroom = tunables->bounded_headroom;
 	cached->drain_boost = tunables->drain_boost;
 	cached->feed_level = tunables->feed_level;
-	cached->feed_boost = tunables->feed_boost;
 	cached->gpu_active_window_ns = tunables->gpu_active_window_ns;
 	cached->damp_window = tunables->damp_window;
 }
@@ -2531,7 +2553,6 @@ static void titan_tunables_restore(struct cpufreq_policy *policy)
 	tunables->bounded_headroom = cached->bounded_headroom;
 	tunables->drain_boost = cached->drain_boost;
 	tunables->feed_level = cached->feed_level;
-	tunables->feed_boost = cached->feed_boost;
 	tunables->gpu_active_window_ns = cached->gpu_active_window_ns;
 	tunables->damp_window = cached->damp_window;
 }
@@ -2686,12 +2707,17 @@ static int titan_init(struct cpufreq_policy *policy)
 	tunables->bounded_headroom = 1;	/* OPP steps, index domain */
 	tunables->drain_boost = 1;	/* OPP steps, latency-sensitive drain */
 	tunables->feed_level = 50;	/* mid-table GPU feed cap */
-	tunables->feed_boost = 1;	/* OPP steps, GPU pipeline drain */
 	/*
 	 * 20 ms = 4x the verified 5 ms kgsl RETIRE liveness tick
-	 * (audit 03): the window must outlive several ticks so a single
-	 * missed tick never flips ACTIVE -> IDLE.  Clamp 10 ms - 5 s at
-	 * the sysfs store.
+	 * (KGSL_GOVERNOR_CALL_INTERVAL, kgsl_pwrscale.h:16; rate-limit
+	 * gate at kgsl_pwrscale.c:348-352): the window must outlive
+	 * several ticks so a single missed tick never flips ACTIVE ->
+	 * IDLE.  Clamp 10 ms - 5 s at the sysfs store.  Caveat
+	 * (findings-02 F2-a): the 10 ms floor sits below the 16 ms
+	 * mid-frame sampling period, so a window under that can blink
+	 * IDLE between mid-frame-only samples of a long single draw;
+	 * the default covers the typical period (16 ms + <= 4 ms
+	 * slack).
 	 */
 	tunables->gpu_active_window_ns = 20ULL * NSEC_PER_MSEC;
 	tunables->damp_window = 4;	/* half the ring; >= TITAN_DAMP_WINDOW_MIN */
