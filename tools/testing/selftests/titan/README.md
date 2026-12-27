@@ -44,7 +44,7 @@ decision functions verbatim from the current source and runs them on the host:
    deterministic scenarios (Groups A-E below) with a CHECK framework.
 4. **`static_checks.py`** asserts properties that are cheaper or more
    precise to verify statically than at runtime (F1-F10).
-5. **`memlat_test.py`** extracts 34 current driver/governor functions and the real
+5. **`memlat_test.py`** extracts 35 current driver/governor functions and the real
    driver structures, compiles them with ASan/UBSan, and injects PMU allocation,
    scheduling, sharing, counter-reset, hotplug, stale-data and lifecycle faults.
    Clock/perf/workqueue/locking services are modeled, not real kernel services.

@@ -23,7 +23,7 @@ FUNCTIONS = [
     "memlat_cpu_index", "read_event", "reset_event_baseline", "optional_failed",
     "update_counts",
     "publish_snapshot", "get_cnt", "clear_snapshot", "delete_event",
-    "alloc_attr", "set_event", "init_common_evs", "free_common_evs",
+    "alloc_attr", "memlat_event_type", "set_event", "init_common_evs", "free_common_evs",
     "free_mon_events", "memlat_check_common_event",
     "memlat_common_event_supported", "set_optional_event",
     "memlat_stall_needed", "free_optional_events", "init_optional_events", "retry_optional_events",
@@ -130,6 +130,9 @@ static unsigned int measurements, updates, masks[8];
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define PERF_TYPE_RAW 4
+#define EPROBE_DEFER 517
+static int llcc_type = -EPROBE_DEFER;
+static int qcom_llcc_pmu_type(void) { return llcc_type; }
 #define PERF_EVENT_STATE_ERROR (-2)
 #define PERF_EVENT_STATE_ACTIVE 1
 #define pr_warn_ratelimited(...) ((void)0)
@@ -180,7 +183,10 @@ static struct perf_event *perf_event_create_kernel_counter(
     e->cpu = cpu; e->config = a->config;
     e->attr = *a;
     if (a->config == mismatch_id) e->attr.pinned = 0;
-    if (a->config == error_id || (a->config != 0x11 && slots[cpu] >= limit)) {
+    if (a->config == QCOM_LLCC_MISS_EVENT) {
+        assert(llcc_type > 0 && a->type == llcc_type);
+        e->state = PERF_EVENT_STATE_ACTIVE; /* separate LLCC hardware */
+    } else if (a->config == error_id || (a->config != 0x11 && slots[cpu] >= limit)) {
         e->state = PERF_EVENT_STATE_ERROR;
     } else {
         e->state = PERF_EVENT_STATE_ACTIVE;
@@ -285,6 +291,7 @@ static void tick(void)
             case 8: e->total += 2000000; break;
             case 0x11: e->total += 20000000; break;
             case 0x24: case 0xe9: e->total += stall_delta; break;
+            case QCOM_LLCC_MISS_EVENT:
             case 0x2a: case 0x17: e->total += 500000; break;
             case 0x16: e->total += 1000; break;
             default: break; /* A measured zero writeback is valid. */
@@ -352,6 +359,18 @@ int main(void)
     tick(); tick();
     CHECK(stats[0][0].sample_valid);
     CHECK(!stats[0][0].stall_valid && !stats[0][0].wb_valid);
+    close_fixture();
+
+    /* Kona v2 must never send LLCC config 0x1000 to raw Arm dispatch. */
+    fixture(); m->miss_ev_id = QCOM_LLCC_MISS_EVENT; limit = 4;
+    CHECK(start_hwmon(&m->hw) == -EPROBE_DEFER && !live);
+    llcc_type = 17; /* arbitrary dynamic perf ID */
+    CHECK(start_hwmon(&m->hw) == 0);
+    CHECK(m->miss_ev[1].pevent->attr.type == llcc_type);
+    CHECK(cpudata[0].common_evs[STALL_IDX].pevent->attr.type == PERF_TYPE_RAW);
+    CHECK(slots[0] == 4 && slots[1] == 4);
+    tick(); tick();
+    CHECK(stats[0][1].sample_valid && stats[0][1].stall_valid && stats[0][1].wb_valid);
     close_fixture();
 
     /* Other Kona consumers retain the previous no-stall behavior. */
@@ -588,6 +607,8 @@ def main():
     gov = (ROOT / "drivers/devfreq/governor_memlat.c").read_text()
     flags = (ROOT / "include/linux/memlat.h").read_text()
     constants = "\n".join(re.findall(r"^#define MEMLAT_INVALID_.*", gov, re.M))
+    llcc = (ROOT / "include/linux/soc/qcom/llcc-pmu.h").read_text()
+    constants += "\n" + re.search(r"^#define QCOM_LLCC_MISS_EVENT.*", llcc, re.M)[0]
     header = (ROOT / "drivers/devfreq/governor_memlat.h").read_text()
     khdr = (ROOT / "include/linux/kernel.h").read_text()
     bodies = [extract_function(driver, name) for name in FUNCTIONS]
@@ -603,7 +624,7 @@ def main():
     structs.append(extract_struct(gov, "memlat_node"))
     enums = extract_enum(driver, "common_ev_idx")
     prototypes = [body[:body.index("{")].rstrip() + ";" for body in bodies]
-    source = "\n\n".join([PRE, flags, constants, extract_mult_frac(khdr), enums] + structs +
+    source = "\n\n".join([constants, PRE, flags, extract_mult_frac(khdr), enums] + structs +
                          [POST] + prototypes + bodies + [TESTS])
     target = OUT / "memlat-current-source.c"
     target.write_text(source)

@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/perf_event.h>
 #include <linux/platform_device.h>
+#include <linux/soc/qcom/llcc-pmu.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>
 
@@ -32,7 +33,6 @@ struct llcc_pmu {
 #define MON_CNT(m, cpu) ((m)->lagg_base + 0x220 + 0x4 * cpu)
 #define to_llcc_pmu(ptr) (container_of(ptr, struct llcc_pmu, pmu))
 
-#define LLCC_RD_EV 0x1000
 #define ENABLE 0x1
 #define CLEAR 0x10
 #define CLEAR_POS 16
@@ -47,6 +47,15 @@ static raw_spinlock_t counter_lock;
 static raw_spinlock_t users_lock;
 static ktime_t last_read;
 static DEFINE_PER_CPU(unsigned int, users_alive);
+
+/* The built-in LLCC PMU has one dynamically allocated perf type. */
+static int llcc_perf_type = -EPROBE_DEFER;
+
+int qcom_llcc_pmu_type(void)
+{
+	return READ_ONCE(llcc_perf_type);
+}
+EXPORT_SYMBOL_GPL(qcom_llcc_pmu_type);
 
 static void mon_disable(struct llcc_pmu *llccpmu, int cpu)
 {
@@ -138,7 +147,7 @@ static int qcom_llcc_event_init(struct perf_event *event)
 {
 	u64 config = event->attr.config;
 
-	if (config == LLCC_RD_EV) {
+	if (config == QCOM_LLCC_MISS_EVENT) {
 		event->hw.config_base = event->attr.config;
 		event->readable_on_cpus = CPU_MASK_ALL;
 		return 0;
@@ -286,9 +295,13 @@ static int qcom_llcc_pmu_probe(struct platform_device *pdev)
 	raw_spin_lock_init(&users_lock);
 
 	ret = perf_pmu_register(&llccpmu->pmu, "llcc-pmu", -1);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_err(&pdev->dev, "Failed to register LLCC PMU (%d)\n", ret);
+		WRITE_ONCE(llcc_perf_type, -ENODEV);
+		return ret;
+	}
 
+	WRITE_ONCE(llcc_perf_type, llccpmu->pmu.type);
 	dev_info(&pdev->dev, "Registered llcc_pmu, type: %d\n",
 		 llccpmu->pmu.type);
 
@@ -305,6 +318,8 @@ static struct platform_driver qcom_llcc_pmu_driver = {
 	.driver = {
 		.name = "qcom-llcc-pmu",
 		.of_match_table = qcom_llcc_pmu_match_table,
+		/* No remove path: perf retains the devm-backed PMU for life. */
+		.suppress_bind_attrs = true,
 	},
 	.probe = qcom_llcc_pmu_probe,
 };

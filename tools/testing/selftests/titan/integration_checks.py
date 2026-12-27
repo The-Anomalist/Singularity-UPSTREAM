@@ -13,6 +13,8 @@ titan = (ROOT / "kernel/sched/cpufreq_titan.c").read_text()
 mon = (ROOT / "drivers/devfreq/arm-memlat-mon.c").read_text()
 gov = (ROOT / "drivers/devfreq/governor_memlat.c").read_text()
 dts = (ROOT / "arch/arm64/boot/dts/vendor/qcom/kona.dtsi").read_text()
+v2 = (ROOT / "arch/arm64/boot/dts/vendor/qcom/kona-v2.dtsi").read_text()
+llcc = (ROOT / "drivers/perf/qcom_llcc_pmu.c").read_text()
 trace = (ROOT / "include/trace/events/power.h").read_text()
 devbw = (ROOT / "drivers/devfreq/devfreq_devbw.c").read_text()
 base = subprocess.check_output(
@@ -53,6 +55,12 @@ for label in ("cpu0_llcc_ddr_latmon", "cpu4_llcc_ddr_latmon"):
     check("qcom,access-ev = <0x16>;" in text and "qcom,wb-ev = <0x18>;" in text,
           label + " paired L2 access/writeback events")
     check("qcom,stall-telemetry;" in text, label + " explicitly opts into stall telemetry")
+    check("qcom,cachemiss-ev = <0x2A>;" in text and
+          'qcom,cachemiss-ev = <0x1000>;' in v2.split('&' + label + ' {')[1].split('}')[0],
+          label + " preserves base L3 refill and v2 LLCC selection")
+check("memlat_event_type(cpu_grp, event_id) == -EPROBE_DEFER" in mon and
+      "WRITE_ONCE(llcc_perf_type, llccpmu->pmu.type)" in llcc,
+      "v2 waits for LLCC PMU registration before publishing its monitor")
 check(dts.count("qcom,stall-telemetry;") == 2,
       "no other Kona memlat consumer opts into new stall behavior")
 silver = node(dts, "cpu0_memlat_cpugrp")

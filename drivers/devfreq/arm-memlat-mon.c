@@ -31,6 +31,7 @@
 #include <linux/list.h>
 #include <linux/refcount.h>
 #include <linux/smp.h>
+#include <linux/soc/qcom/llcc-pmu.h>
 #ifdef CONFIG_ARM64
 #include <asm/cputype.h>
 #include <asm/sysreg.h>
@@ -581,6 +582,14 @@ static struct perf_event_attr *alloc_attr(void)
 	return attr;
 }
 
+static int memlat_event_type(struct memlat_cpu_grp *grp, unsigned int id)
+{
+	/* Kona v2: raw dispatch can select the CPU PMU before LLCC probes. */
+	if (grp->check_common_events && id == QCOM_LLCC_MISS_EVENT)
+		return qcom_llcc_pmu_type();
+	return PERF_TYPE_RAW;
+}
+
 static int set_event(struct memlat_cpu_grp *cpu_grp,
 		     struct event_data *ev, int cpu,
 		     unsigned int event_id,
@@ -588,6 +597,7 @@ static int set_event(struct memlat_cpu_grp *cpu_grp,
 {
 	struct memlat_shared_event *shared;
 	struct perf_event *pevent;
+	int type;
 
 	lockdep_assert_held(&cpu_grp->mons_lock);
 
@@ -597,10 +607,11 @@ static int set_event(struct memlat_cpu_grp *cpu_grp,
 	if (WARN_ON_ONCE(ev->shared || ev->pevent))
 		return -EBUSY;
 
-	/*
-	 * All callers use alloc_attr(), with identical pinned,
-	 * raw-event and exclude-idle attributes.
-	 */
+	/* One type per ID within a group; reset the reused attr each time. */
+	type = memlat_event_type(cpu_grp, event_id);
+	if (type < 0)
+		return type;
+	attr->type = type;
 	list_for_each_entry(shared, &cpu_grp->shared_events, node) {
 		if (shared->cpu != cpu || shared->event_id != event_id)
 			continue;
@@ -1429,6 +1440,10 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 			goto unlock_out;
 		}
 		mon->miss_ev_id = event_id;
+		if (memlat_event_type(cpu_grp, event_id) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto unlock_out;
+		}
 
 		ret = of_property_read_u32(dev->of_node, "qcom,access-ev",
 					   &event_id);
@@ -1530,7 +1545,8 @@ static int arm_memlat_mon_driver_probe(struct platform_device *pdev)
 	}
 
 	if (ret) {
-		dev_err(dev, "Failure to probe memlat device: %d\n", ret);
+		if (ret != -EPROBE_DEFER)
+			dev_err(dev, "Failure to probe memlat device: %d\n", ret);
 		return ret;
 	}
 

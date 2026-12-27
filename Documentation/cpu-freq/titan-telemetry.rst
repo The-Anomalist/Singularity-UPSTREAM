@@ -59,14 +59,20 @@ Event selection and limits
 The existing cache-miss event must remain board/revision-specific. In
 particular, ``kona-v2.dtsi`` overrides the DDR miss event to 0x1000.
 This integration intentionally does not replace it with the base 0x2a.
-0x2a is L3D_CACHE_REFILL. Treat 0x1000 as a platform-specific signal;
-its exact microarchitectural definition still needs vendor confirmation.
+0x2a is L3D_CACHE_REFILL. Qualcomm's ``bindings/perf/qcom-llcc-pmu.txt``
+defines 0x1000 as LLCC misses. On v2 the monitor waits for the LLCC
+provider and addresses its dynamic perf type explicitly. Raw dispatch
+could otherwise route 0x1000 to an Arm counter during early boot.
+The v2 provider accumulates a 24-bit field scaled by eight on each read.
+An overflow within a single hardware read interval cannot be reconstructed
+from the cumulative count. Check for implausible deltas under sustained load.
 The Arm PMU catalogs for `A55 <https://github.com/ARM-software/data/blob/master/pmu/cortex-a55.json>`_
 and `A77 <https://github.com/ARM-software/data/blob/master/pmu/cortex-a77.json>`_
 give event definitions. Silver's selection also relies on the earlier
-Kryo differential tests. The active DDR monitor consumes up to five
-programmable events per CPU (instructions, miss, stall, access, WB),
-plus the cycle counter. The PMU can have fewer free slots.
+Kryo differential tests. The DDR monitor uses four programmable CPU
+events (instructions, stall, access, WB) plus the dedicated cycle counter
+on v2. The base 0x2a configuration also needs a fifth programmable slot.
+The PMU can have fewer free slots.
 
 Boot ordering
 -------------
