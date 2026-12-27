@@ -30,6 +30,7 @@
 #include <trace/events/power.h>
 #include <linux/msm-bus.h>
 #include <linux/msm-bus-board.h>
+#include "governor_memlat.h"
 
 /* Has to be ULL to prevent overflow where this macro is used. */
 #define MBYTE (1ULL << 20)
@@ -466,6 +467,20 @@ int devfreq_add_devbw(struct device *dev)
 	int ddr_type;
 	u32 version;
 
+	if (of_property_read_string(dev->of_node, "governor", &gov_name))
+		gov_name = "performance";
+	if (!strcmp(gov_name, "mem_latency")) {
+		/* The first monitor registers the governor; our own target
+		 * may appear later. Defer before acquiring ICC or OPP state.
+		 */
+#ifdef CONFIG_DEVFREQ_GOV_MEMLAT
+		if (!memlat_target_ready(dev->of_node))
+			return -EPROBE_DEFER;
+#else
+		gov_name = "performance";
+#endif
+	}
+
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
@@ -712,10 +727,19 @@ use_msm_bus:
 		}
 	}
 
-	if (of_property_read_string(dev->of_node, "governor", &gov_name))
-		gov_name = "performance";
-
 	d->df = devfreq_add_device(dev, p, gov_name, NULL);
+	if (IS_ERR(d->df) && !strcmp(gov_name, "mem_latency")) {
+		ret = PTR_ERR(d->df);
+		/* Required PMU slots may already be pinned. Preserve the old
+		 * voter so userspace can retry mem_latency without a reboot.
+		 */
+		if (ret == -EBUSY || ret == -ENOSPC || ret == -EOPNOTSUPP ||
+		    ret == -ENODEV || ret == -ENOENT || ret == -EAGAIN) {
+			dev_warn(dev, "mem_latency unavailable (%d), using performance\n",
+				 ret);
+			d->df = devfreq_add_device(dev, p, "performance", NULL);
+		}
+	}
 	if (IS_ERR(d->df)) {
 		ret = PTR_ERR(d->df);
 		d->df = NULL;

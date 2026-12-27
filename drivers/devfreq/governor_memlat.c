@@ -776,6 +776,26 @@ static struct devfreq_governor devfreq_gov_memlat = {
 	.event_handler = devfreq_memlat_ev_handler,
 };
 
+/* Built-in devbw probes before devfreq registration, outside its locks. */
+bool memlat_target_ready(struct device_node *target)
+{
+	struct memlat_node *node;
+	bool ready = false;
+
+	mutex_lock(&state_lock);
+	mutex_lock(&list_lock);
+	list_for_each_entry(node, &memlat_list, list) {
+		if (memlat_use_cnt && node->gov == &devfreq_gov_memlat &&
+		    node->hw->of_node == target) {
+			ready = true;
+			break;
+		}
+	}
+	mutex_unlock(&list_lock);
+	mutex_unlock(&state_lock);
+	return ready;
+}
+
 static struct devfreq_governor devfreq_gov_compute = {
 	.name = "compute",
 	.get_target_freq = devfreq_memlat_get_freq,
