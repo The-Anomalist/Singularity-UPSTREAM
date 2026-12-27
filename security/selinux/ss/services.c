@@ -2126,6 +2126,9 @@ static void security_load_policycaps(struct selinux_state *state)
 static int security_preserve_bools(struct selinux_state *state,
 				   struct policydb *newpolicydb);
 
+/* Serialize native reloads with in-place policy updates. */
+DEFINE_MUTEX(selinux_policy_update_mutex);
+
 /**
  * security_load_policy - Load a security policy configuration.
  * @data: binary policy data
@@ -2149,6 +2152,7 @@ int security_load_policy(struct selinux_state *state, void *data, size_t len)
 	int rc = 0;
 	struct policy_file file = { data, len }, *fp = &file;
 
+	mutex_lock(&selinux_policy_update_mutex);
 	oldpolicydb = kcalloc(2, sizeof(*oldpolicydb), GFP_KERNEL);
 	if (!oldpolicydb) {
 		rc = -ENOMEM;
@@ -2290,6 +2294,7 @@ err:
 
 out:
 	kfree(oldpolicydb);
+	mutex_unlock(&selinux_policy_update_mutex);
 	return rc;
 }
 
@@ -3762,11 +3767,14 @@ int security_read_policy(struct selinux_state *state,
 	if (!selinux_initialized(state))
 		return -EINVAL;
 
+	mutex_lock(&selinux_policy_update_mutex);
 	*len = security_policydb_len(state);
 
 	*data = vmalloc_user(*len);
-	if (!*data)
-		return -ENOMEM;
+	if (!*data) {
+		rc = -ENOMEM;
+		goto out_unlock;
+	}
 
 	fp.data = *data;
 	fp.len = *len;
@@ -3775,10 +3783,9 @@ int security_read_policy(struct selinux_state *state,
 	rc = policydb_write(policydb, &fp);
 	read_unlock(&state->ss->policy_rwlock);
 
-	if (rc)
-		return rc;
-
-	*len = (unsigned long)fp.data - (unsigned long)*data;
-	return 0;
-
+	if (!rc)
+		*len = (unsigned long)fp.data - (unsigned long)*data;
+out_unlock:
+	mutex_unlock(&selinux_policy_update_mutex);
+	return rc;
 }

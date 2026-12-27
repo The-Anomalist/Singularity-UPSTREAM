@@ -118,6 +118,7 @@ void selinux_ss_init(struct selinux_ss **ss);
 void selinux_avc_init(struct selinux_avc **avc);
 
 extern struct selinux_state selinux_state;
+extern struct mutex selinux_policy_update_mutex;
 
 static inline bool selinux_initialized(const struct selinux_state *state)
 {

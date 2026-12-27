@@ -43,6 +43,11 @@ DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
 #define SUSFS_LOGE(fmt, ...)
 #endif
 
+static inline bool susfs_valid_pathname(const char *path)
+{
+	return path[0] && memchr(path, '\0', SUSFS_MAX_LEN_PATHNAME);
+}
+
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
@@ -58,6 +63,11 @@ void susfs_add_sus_path(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!susfs_valid_pathname(info.target_pathname)) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -111,8 +121,7 @@ void susfs_add_sus_path_loop(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
-	if (*info.target_pathname == '\0') {
-		SUSFS_LOGE("target_pathname cannot be empty\n");
+	if (!susfs_valid_pathname(info.target_pathname)) {
 		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
@@ -320,7 +329,7 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
 
 out_path_put_path:
 	path_put(&path);
-	return 0;
+	return err;
 }
 
 void susfs_add_sus_kstat(void __user **user_info) {
@@ -333,7 +342,7 @@ void susfs_add_sus_kstat(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
-	if (*info.target_pathname == '\0') {
+	if (!susfs_valid_pathname(info.target_pathname)) {
 		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
@@ -448,6 +457,11 @@ void susfs_update_sus_kstat(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!susfs_valid_pathname(info.target_pathname)) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	new_entry = kzalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
 	if (!new_entry) {
 		info.err = -ENOMEM;
@@ -482,6 +496,7 @@ void susfs_update_sus_kstat(void __user **user_info) {
 		}
 	}
 	mutex_unlock(&susfs_mutex_lock_sus_kstat);
+	kfree(new_entry);
 	info.err = -ENOENT;
 
 out_copy_to_user:
@@ -630,8 +645,10 @@ void susfs_set_uname(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
-	if (*info.release == '\0' || *info.version == '\0') {
-		info.err = -EFAULT;
+	if (!info.release[0] || !info.version[0] ||
+	    !memchr(info.release, '\0', sizeof(info.release)) ||
+	    !memchr(info.version, '\0', sizeof(info.version))) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -706,7 +723,7 @@ out_copy_to_user:
 
 /* spoof_cmdline_or_bootconfig */
 #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-static char *fake_cmdline_or_bootconfig = NULL;
+static char fake_cmdline_or_bootconfig[SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE];
 DEFINE_STATIC_KEY_FALSE(susfs_is_fake_cmdline_or_bootconfig_buffer_set);
 static DEFINE_SEQLOCK(susfs_fake_cmdline_or_bootconfig_seqlock);
 
@@ -730,14 +747,6 @@ void susfs_set_cmdline_or_bootconfig(void __user **user_info) {
 	if (*info->fake_cmdline_or_bootconfig == '\0') {
 		info->err = -EINVAL;
 		goto out_copy_to_user;
-	}
-
-	if (!fake_cmdline_or_bootconfig) {
-		fake_cmdline_or_bootconfig = (char *)kzalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);
-		if (!fake_cmdline_or_bootconfig) {
-			info->err = -ENOMEM;
-			goto out_copy_to_user;
-		}
 	}
 
 	write_seqlock(&susfs_fake_cmdline_or_bootconfig_seqlock);
@@ -765,21 +774,27 @@ out_copy_to_user:
 
 int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m)
 {
+	char *buf;
+	size_t avail;
+	ssize_t len;
 	unsigned seq;
 
 	if (!static_branch_unlikely(
 		    &susfs_is_fake_cmdline_or_bootconfig_buffer_set))
 		return 0;
 
+	avail = seq_get_buf(m, &buf);
+	if (!avail) {
+		seq_commit(m, -1);
+		return 1;
+	}
+
+	/* A retry may overwrite the scratch bytes, but must not append them. */
 	do {
 		seq = read_seqbegin(&susfs_fake_cmdline_or_bootconfig_seqlock);
-
-		if (unlikely(!fake_cmdline_or_bootconfig))
-			return 0;
-
-		seq_puts(m, fake_cmdline_or_bootconfig);
+		len = strscpy(buf, fake_cmdline_or_bootconfig, avail);
 	} while (read_seqretry(&susfs_fake_cmdline_or_bootconfig_seqlock, seq));
-
+	seq_commit(m, len);
 	return 1;
 }
 #endif
@@ -804,11 +819,11 @@ void susfs_add_open_redirect(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
-        if (*info.target_pathname == '\0') {
-                info.err = -EINVAL;
-		SUSFS_LOGE("empty target_pathname\n");
-                goto out_copy_to_user;
-        }
+	if (!susfs_valid_pathname(info.target_pathname) ||
+	    !susfs_valid_pathname(info.redirected_pathname)) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
 
 	if (info.uid_scheme < UID_NON_APP_PROC || info.uid_scheme > UID_UMOUNTED_PROC) {
 		info.err = -EINVAL;
@@ -1121,6 +1136,11 @@ void susfs_add_sus_map(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!susfs_valid_pathname(info.target_pathname)) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
 	if (info.err) {
 		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
@@ -1321,7 +1341,6 @@ struct watch_dir {
 	u32 mask;
 	struct path kpath;
 	struct inode *inode;
-	struct fsnotify_mark *mark;
 };
 
 static struct fsnotify_group *g;
@@ -1329,8 +1348,7 @@ static struct fsnotify_group *g;
 static struct watch_dir g_watch = { .path = "/data/media/0", // we choose the underlying f2fs /data/media/0 instead of the FUSE /sdcard
 									.mask = (FS_EVENT_ON_CHILD | FS_ISDIR | FS_OPEN_PERM) };
 
-static int add_mark_on_inode(struct inode *inode, u32 mask,
-								struct fsnotify_mark **out);
+static int add_mark_on_inode(struct inode *inode, u32 mask);
 
 static unsigned long sdcard_cleanup_scheduled;
 static struct delayed_work sdcard_cleanup_dwork;
@@ -1369,21 +1387,25 @@ static int watch_one_dir(struct watch_dir *wd)
 	wd->inode = d_backing_inode(wd->kpath.dentry);
 	if (!wd->inode) {
 		SUSFS_LOGE("wd->inode is NULL\n");
-		path_put(&wd->kpath);
-		return -ENOENT;
+		ret = -ENOENT;
+		goto out_path;
 	}
 	ihold(wd->inode);
 
-	ret = add_mark_on_inode(wd->inode, wd->mask, &wd->mark);
+	ret = add_mark_on_inode(wd->inode, wd->mask);
 	if (ret) {
 		SUSFS_LOGE("add mark failed for %s (%d)\n", wd->path, ret);
 		iput(wd->inode);
 		wd->inode = NULL;
-		path_put(&wd->kpath);
-		return ret;
+		goto out_path;
 	}
 	SUSFS_LOGI("watching %s\n", wd->path);
 	return 0;
+
+out_path:
+	path_put(&wd->kpath);
+	memset(&wd->kpath, 0, sizeof(wd->kpath));
+	return ret;
 }
 
 /*
@@ -1415,14 +1437,20 @@ static int susfs_handle_sdcard_event(struct fsnotify_group *group,
 	return 0;
 }
 
+static void susfs_free_sdcard_mark(struct fsnotify_mark *mark)
+{
+	kfree(mark);
+}
+
 static const struct fsnotify_ops fsnotify_ops = {
 	.handle_event = susfs_handle_sdcard_event,
+	.free_mark = susfs_free_sdcard_mark,
 };
 
-static int add_mark_on_inode(struct inode *inode, u32 mask,
-								struct fsnotify_mark **out)
+static int add_mark_on_inode(struct inode *inode, u32 mask)
 {
 	struct fsnotify_mark *m;
+	int ret;
 
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
@@ -1431,12 +1459,10 @@ static int add_mark_on_inode(struct inode *inode, u32 mask,
 	fsnotify_init_mark(m, g);
 	m->mask = mask;
 
-	if (fsnotify_add_inode_mark(m, inode, 0)) {
-		fsnotify_put_mark(m);
-		return -EINVAL;
-	}
-	*out = m;
-	return 0;
+	ret = fsnotify_add_inode_mark(m, inode, 0);
+	/* The group owns the attached mark; drop our original reference. */
+	fsnotify_put_mark(m);
+	return ret;
 }
 
 static int susfs_sdcard_monitor_fn(void *data)
@@ -1468,14 +1494,20 @@ static int susfs_sdcard_monitor_fn(void *data)
 	g = fsnotify_alloc_group(&fsnotify_ops);
 #endif
 	if (IS_ERR(g)) {
-		return PTR_ERR(g);
+		ret = PTR_ERR(g);
+		g = NULL;
+		return ret;
 	}
 
 	ret = watch_one_dir(&g_watch);
+	if (ret) {
+		fsnotify_destroy_group(g);
+		g = NULL;
+	}
 
 	SUSFS_LOGI("ret: %d\n", ret);
 
-	return 0;
+	return ret;
 }
 
 void susfs_start_sdcard_monitor_fn(void) {

@@ -93,6 +93,7 @@ struct avtab {
 
 int avtab_init(struct avtab *);
 int avtab_alloc(struct avtab *, u32);
+int avtab_alloc_gfp(struct avtab *h, u32 nrules, gfp_t gfp);
 struct avtab_datum *avtab_search(struct avtab *h, struct avtab_key *k);
 void avtab_destroy(struct avtab *h);
 void avtab_hash_eval(struct avtab *h, char *tag);
@@ -109,6 +110,10 @@ int avtab_write(struct policydb *p, struct avtab *a, void *fp);
 
 struct avtab_node *avtab_insert_nonunique(struct avtab *h, struct avtab_key *key,
 					  struct avtab_datum *datum);
+struct avtab_node *avtab_insert_nonunique_gfp(struct avtab *h,
+					      struct avtab_key *key,
+					      struct avtab_datum *datum,
+					      gfp_t gfp);
 
 struct avtab_node *avtab_search_node(struct avtab *h, struct avtab_key *key);
 

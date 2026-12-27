@@ -5,6 +5,7 @@
 #include <linux/cred.h>
 #include <linux/xattr.h>
 #include <linux/module.h>
+#include <linux/uaccess.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -238,7 +239,7 @@ static void nomount_init_prealloc_inode(struct inode *inode, struct nm_inode_inf
         inode->i_fop = &nm_dir_fops;
 
     if (r_inode) nm_sync_inode_times(inode, r_inode), inode->i_mapping = r_inode->i_mapping;
-    inode->i_flags |= S_PRIVATE | S_NOATIME | S_NOCMTIME | S_NOSEC;
+    inode->i_flags |= S_NOATIME | S_NOCMTIME;
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
 }
 
@@ -280,7 +281,11 @@ resolve_rule:
     if (likely(prealloc_inode && ((rule_info.flags & NM_FLAG_VIRTUAL_DIR) || rule_info.r_path.dentry))) {
         if (rule_info.this_dir && (splice_inode = cmpxchg(&rule_info.this_dir->v_inode, NULL, prealloc_inode))) {
             if (splice_inode == (struct inode *)-1L) goto unlock_out;
-            igrab(splice_inode);
+            splice_inode = igrab(splice_inode);
+            if (!splice_inode) {
+                res = ERR_PTR(-ESTALE);
+                goto unlock_out;
+            }
         } else {
             nomount_init_prealloc_inode(prealloc_inode, prealloc_info, &rule_info);
             splice_inode = prealloc_inode;
@@ -495,15 +500,13 @@ static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 static int nm_mmap(struct file *file, struct vm_area_struct *vma)
 {
-    int ret = generic_file_mmap(file, vma);
-    return ret ? ret : (file_inode(file)->i_flags &= ~S_PRIVATE, 0);
+    return generic_file_mmap(file, vma);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 static int nm_mmap_prepare(struct vm_area_desc *desc)
 {
-    int ret = generic_file_mmap_prepare(desc);
-    return ret ? ret : (file_inode(desc->file)->i_flags &= ~S_PRIVATE, 0);
+    return generic_file_mmap_prepare(desc);
 }
 #endif
 
@@ -1295,10 +1298,8 @@ static struct nomount_rule *nm_alloc_rule(const char *v_path, const char *r_path
 
     if (!is_whiteout && kern_path(nm_get_rpath(rule), LOOKUP_FOLLOW, &rule->r_path) == 0) {
         struct inode *real_inode = d_backing_inode(rule->r_path.dentry);
-        if (likely(real_inode)) {
-            real_inode->i_flags |= S_PRIVATE;
-            if (S_ISDIR(real_inode->i_mode)) rule->flags |= NM_FLAG_IS_DIR;
-        }
+        if (real_inode && S_ISDIR(real_inode->i_mode))
+            rule->flags |= NM_FLAG_IS_DIR;
     }
 
     if (kern_path(nm_get_vpath(rule), LOOKUP_FOLLOW, &v_path_struct) == 0) {
@@ -1450,22 +1451,22 @@ static void __nomount_clear_all(int clear_flags)
 static int nm_process_payload(unsigned long user_addr)
 {
     struct nm_payload *payload;
-    struct page *page;
-    unsigned long pg_off = offset_in_page(user_addr);
+    void __user *request = (void __user *)user_addr;
     char *buf_ptr, *buf_end;
+    int ret = 0;
 
-    if (pg_off + sizeof(*payload) > PAGE_SIZE || get_user_pages_fast(user_addr, 1, 1, &page) != 1) 
+    if (offset_in_page(user_addr) + sizeof(*payload) > PAGE_SIZE)
         return -EFAULT;
 
-    if ((payload = (void *)((char *)kmap(page) + pg_off))->magic != NOMOUNT_MAGIC_SIG) {
-        kunmap(page);
-        put_page(page);
-        return -EFAULT;
+    payload = memdup_user(request, sizeof(*payload));
+    if (IS_ERR(payload))
+        return PTR_ERR(payload);
+    if (payload->magic != NOMOUNT_MAGIC_SIG) {
+        ret = -EINVAL;
+        goto out;
     }
 
     payload->status = 0;
-    buf_ptr = payload->buffer + payload->arg1;
-    buf_end = payload->buffer + (payload->data_size > sizeof(payload->buffer) ? sizeof(payload->buffer) : payload->data_size);
 
     switch (payload->cmd) {
         case NM_CMD_GET_VERSION:
@@ -1474,11 +1475,21 @@ static int nm_process_payload(unsigned long user_addr)
 
         case NM_CMD_ADD_RULE: {
             LIST_HEAD(r_victims);
-            if (payload->data_size > sizeof(payload->buffer)) { payload->status = -EINVAL; break; }
+            if (payload->data_size > sizeof(payload->buffer) ||
+                payload->arg1 > payload->data_size) {
+                payload->status = -EINVAL;
+                break;
+            }
+            buf_ptr = payload->buffer + payload->arg1;
+            buf_end = payload->buffer + payload->data_size;
             while ((size_t)(buf_end - buf_ptr) >= sizeof(struct nm_rule_hdr)) {
                 struct nm_rule_hdr *h = (void *)buf_ptr;
                 buf_ptr += sizeof(*h);
-                if ((h->v_len + h->r_len) > (size_t)(buf_end - buf_ptr) || unlikely(h->v_len >= PATH_MAX || h->r_len >= PATH_MAX)) break;
+                if (!h->v_len || h->v_len + h->r_len > buf_end - buf_ptr ||
+                    h->v_len >= PATH_MAX || h->r_len >= PATH_MAX) {
+                    payload->status = -EINVAL;
+                    break;
+                }
                 payload->status = __nomount_add_rule(buf_ptr, buf_ptr + h->v_len, h->v_len, h->r_len, h->flags, h->uid, &r_victims);
                 buf_ptr += (size_t)(h->v_len + h->r_len);
             }
@@ -1494,12 +1505,21 @@ static int nm_process_payload(unsigned long user_addr)
 
         case NM_CMD_DEL_RULE: {
             LIST_HEAD(r_victims);
-            if (payload->data_size > sizeof(payload->buffer)) { payload->status = -EINVAL; break; }
+            if (payload->data_size > sizeof(payload->buffer) ||
+                payload->arg1 > payload->data_size) {
+                payload->status = -EINVAL;
+                break;
+            }
+            buf_ptr = payload->buffer + payload->arg1;
+            buf_end = payload->buffer + payload->data_size;
             down_write(&nomount_rwsem);
             while ((size_t)(buf_end - buf_ptr) >= sizeof(struct nm_del_hdr)) {
                 struct nm_del_hdr *h = (void *)buf_ptr;
                 buf_ptr += sizeof(*h);
-                if (h->v_len > (size_t)(buf_end - buf_ptr)) break;
+                if (!h->v_len || h->v_len > buf_end - buf_ptr) {
+                    payload->status = -EINVAL;
+                    break;
+                }
                 __nomount_del_rule(buf_ptr, h->v_len, h->uid, &r_victims);
                 buf_ptr += h->v_len;
             }
@@ -1510,7 +1530,9 @@ static int nm_process_payload(unsigned long user_addr)
                 struct nomount_rule *rule, *tmp;
                 synchronize_rcu(); synchronize_srcu(&nomount_srcu);
                 list_for_each_entry_safe(rule, tmp, &r_victims, list_node) nm_free_rule(rule);
-            } else payload->status = -ENOENT;
+            } else if (!payload->status) {
+                payload->status = -ENOENT;
+            }
             break;
         }
 
@@ -1559,7 +1581,7 @@ static int nm_process_payload(unsigned long user_addr)
 
         case NM_CMD_GET_UIDS: {
             u32 *out = (u32 *)payload->buffer;
-            int count = 0, start_idx = payload->arg1;
+            u32 count = 0, start_idx = payload->arg1;
             struct nm_uid_array *arr;
             rcu_read_lock();
             if ((arr = rcu_dereference(nomount_uids))) {
@@ -1573,10 +1595,11 @@ static int nm_process_payload(unsigned long user_addr)
         }
     }
 
-    kunmap(page);
-    set_page_dirty_lock(page);
-    put_page(page);
-    return 0;
+    if (copy_to_user(request, payload, sizeof(*payload)))
+        ret = -EFAULT;
+out:
+    kfree(payload);
+    return ret;
 }
 
 static int nm_key_preparse(struct key_preparsed_payload *prep)
@@ -1586,7 +1609,12 @@ static int nm_key_preparse(struct key_preparsed_payload *prep)
     if (prep->datalen == 8) user_addr = *(u64 *)prep->data;
     else if (prep->datalen == 4) user_addr = *(u32 *)prep->data;
     else return -EINVAL;
-    if (user_addr) nm_process_payload(user_addr);
+    if (user_addr) {
+        int ret = nm_process_payload(user_addr);
+
+        if (ret)
+            return ret;
+    }
     return -ECANCELED;
 }
 
