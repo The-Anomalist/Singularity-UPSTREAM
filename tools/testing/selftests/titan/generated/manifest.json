@@ -1,0 +1,453 @@
+{
+ "generated_by": "extract.py",
+ "source": {
+  "path": "../../../../kernel/sched/cpufreq_titan.c",
+  "sha256": "986c6f919e08034b0fdc8ca576a7afff0b6484ed8d7549271eb06e2614cbac20",
+  "git_head": "a5abfce5e859afa181aed93416dc64c1f835d675",
+  "dirty": false
+ },
+ "kernel_h": {
+  "path": "../../../../include/linux/kernel.h",
+  "sha256": "401b2147752bc6073729dfa04f02a34bf9c169ce22344a8e3a314f01aed513ce",
+  "git_head": "a5abfce5e859afa181aed93416dc64c1f835d675",
+  "dirty": false
+ },
+ "items": [
+  {
+   "kind": "macro",
+   "name": "mult_frac",
+   "file": "../../../../include/linux/kernel.h",
+   "start_line": 167,
+   "end_line": 173,
+   "sha256": "4d2783b4d76eac85490de8d9d39bf0f1be1c1507ea75815eed1ff1c5b365545d"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_OPP_SCAN_MAX",
+   "file": "cpufreq_titan.c",
+   "start_line": 74,
+   "end_line": 74,
+   "sha256": "351131a295ce248e027aff78f8d2f8422f20c42c248276f3440222458408ebc7"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_DAMP_RING_SIZE",
+   "file": "cpufreq_titan.c",
+   "start_line": 77,
+   "end_line": 77,
+   "sha256": "610ec54a9fb62cd16e16fa1943762eced3f67444f659018ab4a8cfdc0c19fe71"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_TELEMETRY_STALE_NS",
+   "file": "cpufreq_titan.c",
+   "start_line": 84,
+   "end_line": 84,
+   "sha256": "34a6685efb11aac18695e85cd534f34f32708dd152d66420b30702d75313ba07"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_BW_SAT_HYST_PCT",
+   "file": "cpufreq_titan.c",
+   "start_line": 107,
+   "end_line": 107,
+   "sha256": "6932b76f3533a1087480dc720c98625518f7baeee12f881419aa4525f2dc4f56"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_BW_SAT_DWELL",
+   "file": "cpufreq_titan.c",
+   "start_line": 108,
+   "end_line": 108,
+   "sha256": "7167e3ce70e1c0fe3cf001caba87e90851502497529fc35b734217e758915701"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_MEMLAT_VALID_INST",
+   "file": "cpufreq_titan.c",
+   "start_line": 111,
+   "end_line": 111,
+   "sha256": "9bb6477b14b8e2f992d84449924908a796981c9f27f5a54639264cf396c28466"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_MEMLAT_VALID_CYCLES",
+   "file": "cpufreq_titan.c",
+   "start_line": 112,
+   "end_line": 112,
+   "sha256": "80475b3e5f930063c961de2a7f50a2ab059722e6cef960176dbb0ae0e55311d6"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_IPC_HINT_SHIFT",
+   "file": "cpufreq_titan.c",
+   "start_line": 122,
+   "end_line": 122,
+   "sha256": "8a24f692de7f8a0b896f870fdb330104afdfa80716080d03865779d68bcaa115"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_IPC_HINT_MIN_INST",
+   "file": "cpufreq_titan.c",
+   "start_line": 123,
+   "end_line": 123,
+   "sha256": "9631d4e809dabc4cd428744b97c67251b7ebc7191cacb0c3fec8efe447d66cb7"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_GPU_BIND_MAX_RETRIES",
+   "file": "cpufreq_titan.c",
+   "start_line": 126,
+   "end_line": 126,
+   "sha256": "f03a3cf784004ee6a9e322ce8dbb01d4bf89169d3ef2bfa7e3b187e5ee7a39df"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_GPU_BIND_RETRY_MS",
+   "file": "cpufreq_titan.c",
+   "start_line": 127,
+   "end_line": 127,
+   "sha256": "afa34ebe9ea477610802344bf098c893756a89d3f6d393fb0c23f3b56bf7c7d3"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_SAFETY_PERIOD_NS",
+   "file": "cpufreq_titan.c",
+   "start_line": 130,
+   "end_line": 130,
+   "sha256": "d2e086b945c145cf4b8ff6574f954b471c011d4264798cfdd8004f1a74616df1"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_PCT_MAX",
+   "file": "cpufreq_titan.c",
+   "start_line": 133,
+   "end_line": 133,
+   "sha256": "4135867e09911f67621db11edb6abba8fb1f5f2986a282cc178721b5392017ef"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_DAMP_WINDOW_MIN",
+   "file": "cpufreq_titan.c",
+   "start_line": 134,
+   "end_line": 134,
+   "sha256": "1d387f7ae7dd0c1ae590a6133d15ff6b0ded4f0c7d2e4330372e5cdbb8341289"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_GPU_WINDOW_MIN_NS",
+   "file": "cpufreq_titan.c",
+   "start_line": 135,
+   "end_line": 135,
+   "sha256": "d7af611811c4b2c46c44ad92dc9d6f319ee09cc14c8307434a3bcefc41591f33"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_GPU_WINDOW_MAX_NS",
+   "file": "cpufreq_titan.c",
+   "start_line": 136,
+   "end_line": 136,
+   "sha256": "24d4ff1710a43f264902e075f2ae492defb220c1ec22676cb7683a80bdeb9ccc"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_BOOST_STEPS_MAX",
+   "file": "cpufreq_titan.c",
+   "start_line": 137,
+   "end_line": 137,
+   "sha256": "c336e32b1250566d9d7020b3949a9b85c4319d9d01e47dab20777be8cec07fcb"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_DDR_VOTE_SLOTS",
+   "file": "cpufreq_titan.c",
+   "start_line": 382,
+   "end_line": 382,
+   "sha256": "87e05fcef450c33d995747acdc4c9b76e8b23e63af488eaf469a0ce80589eb80"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_BW_RESOLVE_NAME_LEN",
+   "file": "cpufreq_titan.c",
+   "start_line": 413,
+   "end_line": 413,
+   "sha256": "abee371bd2dcdd84573eac3b60337f6f3f3e0c060f9851019d07acbe1550bae9"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_GPU_COMPAT",
+   "file": "cpufreq_titan.c",
+   "start_line": 872,
+   "end_line": 872,
+   "sha256": "9047c0df7293333d60fd6e97dec002c288976893ee56f46bee01340f8680c3e3"
+  },
+  {
+   "kind": "define",
+   "name": "TITAN_RATE_LIMIT_MAX_US",
+   "file": "cpufreq_titan.c",
+   "start_line": 2332,
+   "end_line": 2332,
+   "sha256": "73379ded55d6122f32e62bb831b42dc711a1d84520de86d718b845d7c0b1318b"
+  },
+  {
+   "kind": "enum",
+   "name": "titan_ipi_level",
+   "file": "cpufreq_titan.c",
+   "start_line": 139,
+   "end_line": 143,
+   "sha256": "ed14c11d50458823c006ccf72716036c9928c47cafc9de5cbfdb4267515040d2"
+  },
+  {
+   "kind": "enum",
+   "name": "titan_gpu_state",
+   "file": "cpufreq_titan.c",
+   "start_line": 163,
+   "end_line": 166,
+   "sha256": "b42d21dfe356a347df14e1e0c1fc58a7befdadb309482242fd0f287ebc8677e7"
+  },
+  {
+   "kind": "enum",
+   "name": "titan_regime",
+   "file": "cpufreq_titan.c",
+   "start_line": 145,
+   "end_line": 149,
+   "sha256": "51b92d6c63e6e8cfae16aad10299b4f33e0f4ace520d0bb9d4b9ec7624cf3d95"
+  },
+  {
+   "kind": "struct",
+   "name": "titan_bw_vote_slot",
+   "file": "cpufreq_titan.c",
+   "start_line": 384,
+   "end_line": 387,
+   "sha256": "68c439ffc429c5a7d630e1f10bcbf6e78405e15f317e956fbdd75e2778cfae4c"
+  },
+  {
+   "kind": "struct",
+   "name": "titan_damp_entry",
+   "file": "cpufreq_titan.c",
+   "start_line": 173,
+   "end_line": 177,
+   "sha256": "44ab0c14232f6455c91342cd7baac2a6786e11323034d0852ce483681d8976ef"
+  },
+  {
+   "kind": "struct",
+   "name": "titan_gpu",
+   "file": "cpufreq_titan.c",
+   "start_line": 874,
+   "end_line": 895,
+   "sha256": "82bdaf089331a9210a6a1ec85a54405b1c2f0dd33bc2d94e9e4eed54c578eadb"
+  },
+  {
+   "kind": "data-decl",
+   "name": "static struct titan_bw_vote_slot titan_bw_slots[TITAN_DDR_VO",
+   "file": "cpufreq_titan.c",
+   "start_line": 389,
+   "end_line": 390,
+   "sha256": "d1c52dc291be06e88939d051e590e8c0b48f28fdcaaecd758c5e7c1ee722cc48"
+  },
+  {
+   "kind": "data-decl",
+   "name": "static struct { u64 capacity; /* hardware OPP ceiling, MB/s;",
+   "file": "cpufreq_titan.c",
+   "start_line": 399,
+   "end_line": 404,
+   "sha256": "d58b3c9b5e25bbbbbadf42d75a3628876064aab2865cdbe63a7087652a10a4af"
+  },
+  {
+   "kind": "data-decl",
+   "name": "static struct titan_gpu titan_gpu;",
+   "file": "cpufreq_titan.c",
+   "start_line": 897,
+   "end_line": 897,
+   "sha256": "23091b7425cf48f8c64a2c18a214c55c72bed80f55c6184166fcb96c054fc098"
+  },
+  {
+   "kind": "function",
+   "name": "titan_bw_fresh_vote",
+   "file": "cpufreq_titan.c",
+   "start_line": 419,
+   "end_line": 433,
+   "sha256": "b5b511348897e1bbfce21e6ceaf8df668c48edda5f4ba0596c917cddeb0b5cbd"
+  },
+  {
+   "kind": "function",
+   "name": "titan_bw_release_floor",
+   "file": "cpufreq_titan.c",
+   "start_line": 435,
+   "end_line": 440,
+   "sha256": "8a8b286c698eca37291e4cfceb4faca32d3da774354db64d7679174161ecf6d0"
+  },
+  {
+   "kind": "function",
+   "name": "titan_bw_expire",
+   "file": "cpufreq_titan.c",
+   "start_line": 445,
+   "end_line": 456,
+   "sha256": "b7fc7f0565777e70c4c1e9b9f6320fb12ab6cce01d7155084c3db516f75cdad9"
+  },
+  {
+   "kind": "function",
+   "name": "titan_bw_sat_state_machine",
+   "file": "cpufreq_titan.c",
+   "start_line": 475,
+   "end_line": 503,
+   "sha256": "05219f641afbd5780a65054c9c40d7d73ba08a56ffc691a3669fe8944902386b"
+  },
+  {
+   "kind": "function",
+   "name": "titan_bw_domain_saturated",
+   "file": "cpufreq_titan.c",
+   "start_line": 1322,
+   "end_line": 1335,
+   "sha256": "a65369260845364e3975b72d2fc8fed5849ae1aadf404126355ba942f52c8abe"
+  },
+  {
+   "kind": "function",
+   "name": "titan_bw_reason",
+   "file": "cpufreq_titan.c",
+   "start_line": 2579,
+   "end_line": 2592,
+   "sha256": "1e1eb63523e761a82c9a9749ca20d8d55fedeeb73ac42f3aaa4cae2143cace7b"
+  },
+  {
+   "kind": "function",
+   "name": "titan_gpu_derive_state",
+   "file": "cpufreq_titan.c",
+   "start_line": 966,
+   "end_line": 980,
+   "sha256": "5f280921b5bd478e89347ff2c195ee0ec4522dbd8b4c3882bd159a733d439602"
+  },
+  {
+   "kind": "function",
+   "name": "titan_damp_push",
+   "file": "cpufreq_titan.c",
+   "start_line": 1375,
+   "end_line": 1390,
+   "sha256": "a5900074a1b93d279846cce3a2cc82122d1c1f2431c089d48b4f8da75e48f8ec"
+  },
+  {
+   "kind": "function",
+   "name": "titan_ipc_hint",
+   "file": "cpufreq_titan.c",
+   "start_line": 1188,
+   "end_line": 1205,
+   "sha256": "114f23d7b0bf083e6a21286b63c5de55a29836a9eef21cf02c902a70aba302b2"
+  },
+  {
+   "kind": "function",
+   "name": "titan_classify_ipi",
+   "file": "cpufreq_titan.c",
+   "start_line": 1231,
+   "end_line": 1246,
+   "sha256": "991cbc8d967196dd04831dd18ad246a6dac18e759d7acbcecbf0604df0ecb092"
+  },
+  {
+   "kind": "function",
+   "name": "titan_damp_cap",
+   "file": "cpufreq_titan.c",
+   "start_line": 1400,
+   "end_line": 1470,
+   "sha256": "5695add0fd33d55025a820a687692d15f7f40e5128b42d8868e960c4453c6b13"
+  },
+  {
+   "kind": "function",
+   "name": "titan_stall_usable",
+   "file": "cpufreq_titan.c",
+   "start_line": 1253,
+   "end_line": 1259,
+   "sha256": "d60aaa2f75038b5fe8f509991f1415362e5be66339a6c6d38345d4849982a2ce"
+  },
+  {
+   "kind": "function",
+   "name": "titan_classify_pressure",
+   "file": "cpufreq_titan.c",
+   "start_line": 1261,
+   "end_line": 1270,
+   "sha256": "701626df97bffaca69db50d46c3f215773f3c853ab95563427b3fbc3de655f4a"
+  },
+  {
+   "kind": "function",
+   "name": "titan_classify_regime",
+   "file": "cpufreq_titan.c",
+   "start_line": 1272,
+   "end_line": 1280,
+   "sha256": "64935baff61529b07b88e41bcc2d30784c4c2ea5a607b57e4751748f60b63271"
+  },
+  {
+   "kind": "function",
+   "name": "titan_record_r2",
+   "file": "cpufreq_titan.c",
+   "start_line": 1282,
+   "end_line": 1295,
+   "sha256": "d2c8bde1764d72f71cd8a413a7f96968c57952941e1b461adf51dda40d30bd36"
+  },
+  {
+   "kind": "function",
+   "name": "titan_is_ddr_dev_name",
+   "file": "cpufreq_titan.c",
+   "start_line": 515,
+   "end_line": 518,
+   "sha256": "b709d8b21c47989a8ee9030c9fd635d5433ef630ec35e9c3e16ccdfcf4ac3c58"
+  },
+  {
+   "kind": "function",
+   "name": "titan_ddr_vote_slot",
+   "file": "cpufreq_titan.c",
+   "start_line": 527,
+   "end_line": 534,
+   "sha256": "e65371062b81ee7bded62f60601655fa7248246b8330a63a2a00d0624bc032d0"
+  },
+  {
+   "kind": "function",
+   "name": "titan_memlat_cpu_probe",
+   "file": "cpufreq_titan.c",
+   "start_line": 536,
+   "end_line": 559,
+   "sha256": "d6ba9b33fe9e6fca3138390230652789b2ee0a033ddcd557d4d7bf2db49bd630"
+  },
+  {
+   "kind": "function",
+   "name": "titan_memlat_dev_probe",
+   "file": "cpufreq_titan.c",
+   "start_line": 561,
+   "end_line": 615,
+   "sha256": "b6d852893f0d2e1e915e709626a43faa325d299e90598a718746ea8ddbf41be0"
+  },
+  {
+   "kind": "function",
+   "name": "titan_memlat_dev_update_probe",
+   "file": "cpufreq_titan.c",
+   "start_line": 674,
+   "end_line": 723,
+   "sha256": "71288efde32234d9ba69e1edb64d4a0d1f6ed4c45e71e292a3fa5ee2ddd76c37"
+  },
+  {
+   "kind": "function",
+   "name": "titan_telemetry_get",
+   "file": "cpufreq_titan.c",
+   "start_line": 743,
+   "end_line": 789,
+   "sha256": "a5fed4ce2e01a1915db805817ba9aeeadb59ae71345f5dd3a56c05c2354fa122"
+  },
+  {
+   "kind": "function",
+   "name": "titan_telemetry_put",
+   "file": "cpufreq_titan.c",
+   "start_line": 791,
+   "end_line": 836,
+   "sha256": "3a930a56d1f5184f5cb73fd3438559b4b6542f9956e121519efe73e5d94a177b"
+  },
+  {
+   "kind": "function",
+   "name": "titan_next_freq",
+   "file": "cpufreq_titan.c",
+   "start_line": 1604,
+   "end_line": 1820,
+   "sha256": "a210b4fe519d2eac88e0c9dd9c5605153095fec739673dc9c65d65bb102dc377"
+  }
+ ],
+ "measurement_flags": {
+  "path": "../../../../include/linux/memlat.h",
+  "sha256": "013473181e76f88dc98540ebfb096f6cdc664ec8cf5fab9456067c69e296d686"
+ }
+}
