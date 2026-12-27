@@ -15,6 +15,23 @@ Required properties:
 - qcom,cpulist:			List of CPU phandles to be monitored in a
 				cluster. Must be a superset of cpulists
 				described in second level nodes.
+Optional properties:
+- qcom,inst-ev:			Instruction event, default 0x08.
+- qcom,cyc-ev:			Cycle event, default 0x11.
+- qcom,stall-ev:			Stall cycle event. Absent means unavailable,
+				not 100% stall. Allocation is best effort.
+- qcom,stall-is-backend:		Stall event measures general backend resource
+				stalls rather than memory-specific stalls.
+				Consumers must corroborate with memory events.
+- qcom,pmu-common-events:	Validate optional architectural events against
+				each CPU's PMCEID before allocation on arm64.
+				The implementation-defined 0xe9 load-cache stall
+				event is allowed only for Kryo 5xx Silver
+				(MIDR implementer 0x51, part 0x805), validated
+				on SM8250. Other nonarchitectural events are
+				unavailable when this property is present.
+				Unsupported or unallocatable optional events
+				must not disable instruction/cycle/miss samples.
 
 [Second Level Nodes]
 Required properties:
@@ -31,12 +48,16 @@ Optional properties:
 				cluster. Must be a subset of the cpulist
 				described in first level node. Defaults to
 				cpulist in first level node if not specified.
-- qcom,inst-ev:			The instruction count event that this monitor is
-				supposed to measure. Defaults to 0x08 if not
-				specified.
-- qcom,stall-cycle-ev:		The stall cycle count that this monitor is
-				supposed to measure. Assumes 100% stall if not
-				specified.
+- qcom,access-ev:		Cache access event used as the writeback ratio
+				denominator. Must be paired with qcom,wb-ev.
+- qcom,wb-ev:			Cache writeback event. Both optional events
+				must run for writeback validity. A valid zero
+				numerator is distinct from missing telemetry.
+- qcom,stall-telemetry:		Opt this monitor into common stall measurements
+				when the parent uses qcom,pmu-common-events.
+				This keeps unrelated Kona L3/LLCC/compute
+				consumers at their existing no-stall behavior.
+				Legacy parents retain their stall configuration.
 - qcom,ddr-type:		Optional property indicates ddr type which can support
 				different frequencies for a given target.
 - qcom,ratio-ceil:		Initial instruction/cache-miss ratio ceiling for
@@ -55,13 +76,12 @@ Example:
 	qcom,arm-memlat-cpugrp {
 		compatible = "qcom,arm-memlat-cpugrp";
 		qcom,cpulist = <&CPU0 &CPU1>;
+		/* Supply qcom,stall-ev here only after hardware validation. */
 
 		qcom,arm-memlat-mon {
 			compatible = "qcom,arm-memlat-mon";
 			qcom,target-dev = <&memlat0>;
 			qcom,cachemiss-ev = <0x2A>;
-			qcom,inst-ev = <0x08>;
-			qcom,stall-cycle-ev = <0xE7>;
 			ddr3-map {
 				qcom,ddr-type = <DDR_TYPE_LPDDR3>;
 				qcom,core-dev-table =

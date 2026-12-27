@@ -30,6 +30,11 @@
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/refcount.h>
+#include <linux/smp.h>
+#ifdef CONFIG_ARM64
+#include <asm/cputype.h>
+#include <asm/sysreg.h>
+#endif
 
 #include <trace/events/power.h>
 
@@ -76,6 +81,8 @@ struct event_data {
 	unsigned long last_delta;
 	bool baseline_valid;
 	bool valid;
+	bool unsupported;
+	bool failure_reported;
 };
 
 struct cpu_data {
@@ -131,6 +138,8 @@ struct memlat_mon {
 	spinlock_t		snapshot_lock;
 	unsigned long		snapshot_valid_until;
 	bool			snapshot_valid;
+	bool			snapshot_pending;
+	u64			snapshot_failures;
 
 	struct memlat_cpu_grp	*cpu_grp;
 };
@@ -162,6 +171,11 @@ struct memlat_cpu_grp {
 	struct list_head shared_events;
 	cpumask_t		cpus;
 	unsigned int		common_ev_ids[NUM_COMMON_EVS];
+	bool			check_common_events;
+	bool			stall_is_backend;
+	cpumask_t		optional_retry;
+	unsigned long		retry_after;
+	u64			allocation_failures;
 	struct cpu_data		*cpus_data;
 	ktime_t			last_update_ts;
 	unsigned long		last_ts_delta_us;
@@ -203,6 +217,10 @@ static inline unsigned int memlat_cpu_index(
 #define to_mon(hwmon) container_of(hwmon, struct memlat_mon, hw)
 
 static struct workqueue_struct *memlat_wq;
+static void reset_group_baselines(struct memlat_cpu_grp *cpu_grp);
+static void retry_optional_events(struct memlat_cpu_grp *cpu_grp);
+static void delete_event(struct memlat_cpu_grp *cpu_grp,
+			 struct event_data *event);
 
 static inline void read_event(struct memlat_cpu_grp *cpu_grp,
 			      struct event_data *event)
@@ -220,6 +238,10 @@ static inline void read_event(struct memlat_cpu_grp *cpu_grp,
 		event->baseline_valid = false;
 		return;
 	}
+	if (!cpu_online(shared->cpu)) {
+		event->baseline_valid = false;
+		return;
+	}
 
 	/*
 	 * Read each physical perf event at most once per group update.
@@ -234,6 +256,7 @@ static inline void read_event(struct memlat_cpu_grp *cpu_grp,
 		 */
 		if (state == PERF_EVENT_STATE_ERROR) {
 			if (!shared->error_reported) {
+				cpu_grp->allocation_failures++;
 				pr_warn_ratelimited(
 					"PMU scheduling error: CPU%d event 0x%x\n",
 					shared->cpu, shared->event_id);
@@ -248,6 +271,10 @@ static inline void read_event(struct memlat_cpu_grp *cpu_grp,
 					      &shared->sample_enabled,
 					      &shared->sample_running);
 		shared->sample_cached = true;
+	}
+	if (READ_ONCE(shared->pevent->state) == PERF_EVENT_STATE_ERROR) {
+		event->baseline_valid = false;
+		return;
 	}
 
 	total = shared->sample_total;
@@ -292,6 +319,18 @@ static void reset_event_baseline(struct event_data *event)
 	event->valid = false;
 }
 
+/* A pinned event can enter ERROR after installation (e.g. on CPU online). */
+static bool optional_failed(struct memlat_cpu_grp *grp,
+			    struct event_data *event, unsigned int cpu)
+{
+	if (!event->pevent ||
+	    READ_ONCE(event->pevent->state) != PERF_EVENT_STATE_ERROR)
+		return false;
+	cpumask_set_cpu(cpu, &grp->optional_retry);
+	grp->retry_after = jiffies + msecs_to_jiffies(5000);
+	return true;
+}
+
 static void update_counts(struct memlat_cpu_grp *cpu_grp)
 {
 	struct memlat_shared_event *shared;
@@ -301,6 +340,13 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 	unsigned long delta = ktime_us_delta(now, cpu_grp->last_update_ts);
 
 	lockdep_assert_held(&cpu_grp->mons_lock);
+
+	/* Freezer/suspend gaps must not publish a pre-suspend rate window. */
+	if (delta > max_t(unsigned long, 100000,
+			  (unsigned long)cpu_grp->update_ms * 3000)) {
+		reset_group_baselines(cpu_grp);
+		delta = 1;
+	}
 
 	list_for_each_entry(shared, &cpu_grp->shared_events, node)
 		shared->sample_cached = false;
@@ -317,6 +363,8 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 
 		for (i = 0; i < NUM_COMMON_EVS; i++)
 			read_event(cpu_grp, &common_evs[i]);
+		if (optional_failed(cpu_grp, &common_evs[STALL_IDX], cpu))
+			delete_event(cpu_grp, &common_evs[STALL_IDX]);
 
 		cpu_data->stall_valid =
 			common_evs[STALL_IDX].valid &&
@@ -376,6 +424,11 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 			if (mon->wb_ev_id && mon->access_ev_id) {
 				read_event(cpu_grp, &mon->wb_ev[mon_idx]);
 				read_event(cpu_grp, &mon->access_ev[mon_idx]);
+				if (optional_failed(cpu_grp, &mon->wb_ev[mon_idx], cpu) ||
+				    optional_failed(cpu_grp, &mon->access_ev[mon_idx], cpu)) {
+					delete_event(cpu_grp, &mon->wb_ev[mon_idx]);
+					delete_event(cpu_grp, &mon->access_ev[mon_idx]);
+				}
 			}
 		}
 	}
@@ -404,8 +457,9 @@ static void publish_snapshot(struct memlat_hwmon *hw)
 			 (common_evs[INST_IDX].valid &&
 			  mon->miss_ev[mon_idx].valid));
 		devstats->freq = cpu_data->freq;
-		devstats->stall_pct = cpu_data->stall_pct;
-		devstats->stall_valid = cpu_data->stall_valid;
+		devstats->stall_valid = cpu_data->stall_valid && hw->use_stall;
+		devstats->stall_pct = devstats->stall_valid ?
+			cpu_data->stall_pct : 0;
 		devstats->inst_count = common_evs[INST_IDX].last_delta;
 
 		if (mon->miss_ev)
@@ -438,6 +492,8 @@ static void publish_snapshot(struct memlat_hwmon *hw)
 		msecs_to_jiffies(max_t(unsigned int, 100,
 				      cpu_grp->update_ms * 3));
 	mon->snapshot_valid = true;
+	mon->snapshot_pending = true;
+	mon->snapshot_failures = cpu_grp->allocation_failures;
 
 	spin_unlock_irqrestore(&mon->snapshot_lock, flags);
 }
@@ -451,6 +507,9 @@ static unsigned long get_cnt(struct memlat_hwmon *hw)
 	spin_lock_irqsave(&mon->snapshot_lock, flags);
 	memcpy(hw->core_stats, mon->snapshot,
 	       hw->num_cores * sizeof(*hw->core_stats));
+	hw->new_sample = mon->snapshot_pending;
+	hw->pmu_failures = mon->snapshot_failures;
+	mon->snapshot_pending = false;
 
 	if (!mon->snapshot_valid ||
 	    time_after_eq(jiffies, mon->snapshot_valid_until)) {
@@ -473,6 +532,7 @@ static void clear_snapshot(struct memlat_mon *mon)
 	spin_lock_irqsave(&mon->snapshot_lock, flags);
 
 	mon->snapshot_valid = false;
+	mon->snapshot_pending = false;
 	mon->snapshot_valid_until = 0;
 
 	memset(mon->snapshot, 0,
@@ -562,6 +622,26 @@ static int set_event(struct memlat_cpu_grp *cpu_grp,
 		kfree(shared);
 		return PTR_ERR(pevent);
 	}
+	/*
+	 * This vendor perf core can share by type/config alone. A profiler
+	 * with different scheduling or privilege filters is not our counter.
+	 * Drop only our reference; never reconfigure another consumer.
+	 */
+	if (pevent->attr.pinned != attr->pinned ||
+	    pevent->attr.exclude_idle != attr->exclude_idle ||
+	    pevent->attr.exclude_user != attr->exclude_user ||
+	    pevent->attr.exclude_kernel != attr->exclude_kernel ||
+	    pevent->attr.exclude_hv != attr->exclude_hv ||
+	    pevent->attr.sample_period != attr->sample_period) {
+		perf_event_release_kernel(pevent);
+		kfree(shared);
+		return -EBUSY;
+	}
+	if (READ_ONCE(pevent->state) == PERF_EVENT_STATE_ERROR) {
+		perf_event_release_kernel(pevent);
+		kfree(shared);
+		return -EBUSY;
+	}
 
 	shared->cpu = cpu;
 	shared->event_id = event_id;
@@ -586,7 +666,8 @@ static int init_common_evs(struct memlat_cpu_grp *cpu_grp,
 	for_each_cpu(cpu, &cpu_grp->cpus) {
 		struct event_data *common_evs = to_common_evs(cpu_grp, cpu);
 
-		for (i = 0; i < NUM_COMMON_EVS; i++) {
+		/* Required counters precede all optional pressure counters. */
+		for (i = 0; i < STALL_IDX; i++) {
 			ret = set_event(cpu_grp, &common_evs[i], cpu,
 					cpu_grp->common_ev_ids[i], attr);
 			if (ret)
@@ -620,6 +701,7 @@ static void memlat_monitor_work(struct work_struct *work)
 	mutex_lock(&cpu_grp->mons_lock);
 	if (!cpu_grp->num_active_mons || !cpu_grp->update_ms)
 		goto unlock_out;
+	retry_optional_events(cpu_grp);
 	update_counts(cpu_grp);
 	for (i = 0; i < cpu_grp->num_mons; i++) {
 		struct devfreq *df;
@@ -669,6 +751,201 @@ static void free_mon_events(struct memlat_mon *mon)
 	}
 }
 
+/*
+ * Raw perf event creation does NOT validate PMCEID in this kernel. Check
+ * architectural optional events on the actual target CPU, not the PMU's
+ * representative CPU (Kona exposes one PMU across heterogeneous cores).
+ * The remote callback only reads registers; allocation remains sleepable.
+ */
+struct memlat_event_check {
+	unsigned int id;
+	bool supported;
+};
+
+#ifdef CONFIG_ARM64
+static void memlat_check_common_event(void *info)
+{
+	struct memlat_event_check *check = info;
+	u64 events;
+
+	/*
+	 * Kryo 5xx Silver: STALL_BACKEND_LD_CACHE, validated with dependent
+	 * memory loads on SM8250. Not advertised by architectural PMCEID.
+	 * Never apply this implementation-defined event to an Arm big core.
+	 */
+	if (check->id == 0xe9) {
+		check->supported = (read_cpuid_id() & MIDR_CPU_MODEL_MASK) ==
+			MIDR_KRYO5S;
+		return;
+	}
+	events = check->id < 32 ? read_sysreg(pmceid0_el0) :
+				 read_sysreg(pmceid1_el0);
+
+	check->supported = events & BIT_ULL(check->id & 31);
+}
+#endif
+
+static int memlat_common_event_supported(unsigned int cpu, unsigned int id)
+{
+	struct memlat_event_check check = { .id = id };
+#ifdef CONFIG_ARM64
+	int ret;
+
+	if (!id || (id >= 64 && id != 0xe9))
+		return false;
+
+	cpus_read_lock();
+	ret = smp_call_function_single(cpu, memlat_check_common_event,
+				       &check, 1);
+	cpus_read_unlock();
+	if (ret)
+		return ret;
+#endif
+	return check.supported;
+}
+
+static void set_optional_event(struct memlat_cpu_grp *cpu_grp,
+			       struct event_data *event, unsigned int cpu,
+			       unsigned int id, struct perf_event_attr *attr)
+{
+	int ret;
+
+	if (!id || event->shared || event->unsupported)
+		return;
+	if (!cpu_online(cpu)) {
+		cpumask_set_cpu(cpu, &cpu_grp->optional_retry);
+		return;
+	}
+	ret = cpu_grp->check_common_events ?
+		memlat_common_event_supported(cpu, id) : 1;
+	if (ret < 0) {
+		cpumask_set_cpu(cpu, &cpu_grp->optional_retry);
+		return;
+	}
+	if (!ret) {
+		event->unsupported = true;
+		pr_info_ratelimited("CPU%u optional event 0x%x unavailable\n",
+				    cpu, id);
+		return;
+	}
+
+	ret = set_event(cpu_grp, event, cpu, id, attr);
+	if (!ret && event->pevent &&
+	    READ_ONCE(event->pevent->state) == PERF_EVENT_STATE_ERROR) {
+		delete_event(cpu_grp, event);
+		ret = -EBUSY;
+	}
+	if (ret) {
+		cpu_grp->allocation_failures++;
+		if (!event->failure_reported)
+			pr_warn_ratelimited("CPU%u optional event 0x%x failed: %d\n",
+					    cpu, id, ret);
+	}
+	event->failure_reported = !!ret;
+	if (ret == -ENODEV || ret == -EBUSY || ret == -EAGAIN ||
+	    ret == -ENOMEM || ret == -ENOSPC) {
+		cpumask_set_cpu(cpu, &cpu_grp->optional_retry);
+		cpu_grp->retry_after = jiffies + msecs_to_jiffies(5000);
+	}
+}
+
+static bool memlat_stall_needed(struct memlat_cpu_grp *cpu_grp)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&cpu_grp->mons_lock);
+	for (i = 0; i < cpu_grp->num_mons; i++)
+		if (cpu_grp->mons[i].is_active &&
+		    cpu_grp->mons[i].hw.use_stall)
+			return true;
+	return false;
+}
+
+static void free_optional_events(struct memlat_cpu_grp *cpu_grp)
+{
+	unsigned int cpu, i;
+
+	for_each_cpu(cpu, &cpu_grp->cpus)
+		delete_event(cpu_grp, &to_common_evs(cpu_grp, cpu)[STALL_IDX]);
+
+	for (i = 0; i < cpu_grp->num_mons; i++) {
+		struct memlat_mon *mon = &cpu_grp->mons[i];
+
+		if (!mon->is_active)
+			continue;
+		for_each_cpu(cpu, &mon->cpus) {
+			unsigned int idx = memlat_cpu_index(&mon->cpus, cpu);
+
+			if (mon->access_ev)
+				delete_event(cpu_grp, &mon->access_ev[idx]);
+			if (mon->wb_ev)
+				delete_event(cpu_grp, &mon->wb_ev[idx]);
+		}
+	}
+}
+
+static void init_optional_events(struct memlat_cpu_grp *cpu_grp,
+				 struct perf_event_attr *attr)
+{
+	unsigned int cpu, i;
+	bool need_stall = memlat_stall_needed(cpu_grp);
+
+	if (!cpu_grp->num_active_mons)
+		return;
+	for_each_cpu(cpu, &cpu_grp->cpus) {
+		if (cpu_online(cpu))
+			cpumask_clear_cpu(cpu, &cpu_grp->optional_retry);
+		if (need_stall)
+			set_optional_event(cpu_grp,
+					   &to_common_evs(cpu_grp, cpu)[STALL_IDX],
+					   cpu, cpu_grp->common_ev_ids[STALL_IDX],
+					   attr);
+	}
+
+	for (i = 0; i < cpu_grp->num_mons; i++) {
+		struct memlat_mon *mon = &cpu_grp->mons[i];
+
+		if (!mon->is_active || !mon->access_ev || !mon->wb_ev)
+			continue;
+		for_each_cpu(cpu, &mon->cpus) {
+			unsigned int idx = memlat_cpu_index(&mon->cpus, cpu);
+
+			if (mon->wb_ev[idx].unsupported)
+				continue;
+			set_optional_event(cpu_grp, &mon->access_ev[idx], cpu,
+					   mon->access_ev_id, attr);
+			if (!mon->access_ev[idx].pevent)
+				continue;
+			set_optional_event(cpu_grp, &mon->wb_ev[idx], cpu,
+					   mon->wb_ev_id, attr);
+			/* A partial ratio must not strand a pinned counter. */
+			if (!mon->wb_ev[idx].pevent)
+				delete_event(cpu_grp, &mon->access_ev[idx]);
+		}
+	}
+}
+
+static void retry_optional_events(struct memlat_cpu_grp *cpu_grp)
+{
+	struct perf_event_attr *attr;
+
+	/*
+	 * Use existing work after hotplug or transient slot pressure. Avoid
+	 * repeated allocation at polling cadence or retrying unsupported IDs.
+	 */
+	if (!cpumask_intersects(&cpu_grp->optional_retry, cpu_online_mask))
+		return;
+	if (cpu_grp->retry_after &&
+	    !time_after_eq(jiffies, cpu_grp->retry_after))
+		return;
+	cpu_grp->retry_after = 0;
+	attr = alloc_attr();
+	if (!attr)
+		return;
+	init_optional_events(cpu_grp, attr);
+	kfree(attr);
+}
+
 static void set_update_ms(struct memlat_cpu_grp *cpu_grp);
 
 static int start_hwmon(struct memlat_hwmon *hw)
@@ -690,6 +967,13 @@ static int start_hwmon(struct memlat_hwmon *hw)
 	}
 
 	should_init_cpu_grp = !cpu_grp->num_active_mons;
+	cpu_grp->retry_after = 0;
+	cpumask_clear(&cpu_grp->optional_retry);
+	/*
+	 * A newly started required monitor takes precedence over optional
+	 * counters already running for another consumer in this group.
+	 */
+	free_optional_events(cpu_grp);
 	if (should_init_cpu_grp) {
 		ret = init_common_evs(cpu_grp, attr);
 		if (ret)
@@ -707,24 +991,13 @@ static int start_hwmon(struct memlat_hwmon *hw)
 					mon->miss_ev_id, attr);
 			if (ret)
 				goto rollback;
-
-			if (mon->access_ev_id && mon->wb_ev_id) {
-				ret = set_event(cpu_grp, &mon->access_ev[idx], cpu,
-						mon->access_ev_id, attr);
-				if (ret)
-					goto rollback;
-
-				ret = set_event(cpu_grp, &mon->wb_ev[idx], cpu,
-						mon->wb_ev_id, attr);
-				if (ret)
-					goto rollback;
-			}
 		}
 	}
 
 	clear_snapshot(mon);
 	mon->is_active = true;
 	cpu_grp->num_active_mons++;
+	init_optional_events(cpu_grp, attr);
 
 	mon->requested_update_ms = hw->df->profile->polling_ms;
 	set_update_ms(cpu_grp);
@@ -732,9 +1005,12 @@ static int start_hwmon(struct memlat_hwmon *hw)
 	goto unlock_out;
 
 rollback:
+	cpu_grp->allocation_failures++;
 	free_mon_events(mon);
 	if (should_init_cpu_grp)
 		free_common_evs(cpu_grp);
+	else
+		init_optional_events(cpu_grp, attr);
 
 unlock_out:
 	mutex_unlock(&cpu_grp->mons_lock);
@@ -757,6 +1033,13 @@ static void stop_hwmon(struct memlat_hwmon *hw)
 	mon->is_active = false;
 	cpu_grp->num_active_mons--;
 	free_mon_events(mon);
+	if (!memlat_stall_needed(cpu_grp)) {
+		unsigned int cpu;
+
+		for_each_cpu(cpu, &cpu_grp->cpus)
+			delete_event(cpu_grp,
+				     &to_common_evs(cpu_grp, cpu)[STALL_IDX]);
+	}
 
 	clear_snapshot(mon);
 
@@ -764,6 +1047,8 @@ static void stop_hwmon(struct memlat_hwmon *hw)
 
 	if (!cpu_grp->num_active_mons)
 		free_common_evs(cpu_grp);
+	else
+		cpu_grp->retry_after = 0;
 	mutex_unlock(&cpu_grp->mons_lock);
 }
 
@@ -816,6 +1101,15 @@ static void reset_group_baselines(struct memlat_cpu_grp *cpu_grp)
 
 	cpu_grp->last_update_ts = ktime_get();
 	cpu_grp->last_ts_delta_us = 0;
+}
+
+static void reset_hwmon(struct memlat_hwmon *hw)
+{
+	struct memlat_cpu_grp *cpu_grp = to_mon(hw)->cpu_grp;
+
+	mutex_lock(&cpu_grp->mons_lock);
+	reset_group_baselines(cpu_grp);
+	mutex_unlock(&cpu_grp->mons_lock);
 }
 
 static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
@@ -982,6 +1276,10 @@ static int memlat_cpu_grp_probe(struct platform_device *pdev)
 		event_id = CYC_EV;
 	}
 	cpu_grp->common_ev_ids[CYC_IDX] = event_id;
+	cpu_grp->check_common_events = of_property_read_bool(dev->of_node,
+							     "qcom,pmu-common-events");
+	cpu_grp->stall_is_backend = of_property_read_bool(dev->of_node,
+							  "qcom,stall-is-backend");
 
 	ret = of_property_read_u32(dev->of_node, "qcom,stall-ev", &event_id);
 	if (ret)
@@ -1097,6 +1395,11 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 	hw->start_hwmon = &start_hwmon;
 	hw->stop_hwmon = &stop_hwmon;
 	hw->get_cnt = &get_cnt;
+	hw->reset_hwmon = &reset_hwmon;
+	/* Kona's new measurements must not retune other memlat consumers. */
+	hw->use_stall = !cpu_grp->check_common_events ||
+		of_property_read_bool(dev->of_node, "qcom,stall-telemetry");
+	hw->stall_is_backend = cpu_grp->stall_is_backend && hw->use_stall;
 	if (of_get_child_count(dev->of_node))
 		hw->get_child_of_node = &parse_child_nodes;
 	hw->request_update_ms = &request_update_ms;
@@ -1146,17 +1449,16 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 				devm_kzalloc(dev, num_cpus *
 					     sizeof(*mon->access_ev),
 					     GFP_KERNEL);
-			if (!mon->access_ev) {
-				ret = -ENOMEM;
-				goto unlock_out;
-			}
-
 			mon->wb_ev =
 				devm_kzalloc(dev, num_cpus *
 					     sizeof(*mon->wb_ev), GFP_KERNEL);
-			if (!mon->wb_ev) {
-				ret = -ENOMEM;
-				goto unlock_out;
+			if (!mon->access_ev || !mon->wb_ev) {
+				cpu_grp->allocation_failures++;
+				mon->access_ev = NULL;
+				mon->wb_ev = NULL;
+				mon->access_ev_id = 0;
+				mon->wb_ev_id = 0;
+				dev_warn(dev, "No memory for optional WB counters\n");
 			}
 		}
 

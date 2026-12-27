@@ -761,12 +761,13 @@ TRACE_EVENT(memlat_cpu_sample,
 		__entry->interval_us, __entry->valid)
 );
 
+/* Device-measurement validity/semantics flags: include/linux/memlat.h. */
 TRACE_EVENT(memlat_dev_meas,
 	TP_PROTO(const char *name, unsigned int dev_id, unsigned long inst,
 		 unsigned long mem, unsigned long freq, unsigned int stall,
-		 unsigned int wb, unsigned int ratio),
+		 unsigned int wb, unsigned int ratio, unsigned int valid),
 
-	TP_ARGS(name, dev_id, inst, mem, freq, stall, wb, ratio),
+	TP_ARGS(name, dev_id, inst, mem, freq, stall, wb, ratio, valid),
 
 	TP_STRUCT__entry(
 		__string(name, name)
@@ -777,6 +778,7 @@ TRACE_EVENT(memlat_dev_meas,
 		__field(unsigned int, stall)
 		__field(unsigned int, wb)
 		__field(unsigned int, ratio)
+		__field(unsigned int, valid)
 	),
 
 	TP_fast_assign(
@@ -788,17 +790,19 @@ TRACE_EVENT(memlat_dev_meas,
 		__entry->stall = stall;
 		__entry->wb = wb;
 		__entry->ratio = ratio;
+		__entry->valid = valid;
 	),
 
-	TP_printk("dev: %s, id=%u, inst=%lu, mem=%lu, freq=%lu, stall=%u, wb=%u, ratio=%u",
-		__get_str(name),
-		__entry->dev_id,
-		__entry->inst,
-		__entry->mem,
-		__entry->freq,
-		__entry->stall,
-		__entry->wb,
-		__entry->ratio)
+	TP_printk("dev: %s, id=%u, inst=%lu, mem=%lu, freq=%lu, stall=%u, wb=%u, ratio=%u, valid=0x%x",
+		  __get_str(name),
+		  __entry->dev_id,
+		  __entry->inst,
+		  __entry->mem,
+		  __entry->freq,
+		  __entry->stall,
+		  __entry->wb,
+		  __entry->ratio,
+		  __entry->valid)
 );
 
 TRACE_EVENT(memlat_dev_update,

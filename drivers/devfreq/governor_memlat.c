@@ -22,6 +22,7 @@
 #include <linux/device.h>
 #include <linux/of.h>
 #include <linux/devfreq.h>
+#include <linux/memlat.h>
 #include "governor.h"
 #include "governor_memlat.h"
 
@@ -56,6 +57,8 @@ struct memlat_node {
 	struct devfreq_governor *gov;
 	const struct attribute_group *attr_grp;
 	unsigned long resume_freq;
+	u64 stall_valid, stall_invalid;
+	u64 wb_valid, wb_invalid;
 };
 
 static LIST_HEAD(memlat_list);
@@ -239,6 +242,21 @@ static int start_monitor(struct devfreq *df)
 	return 0;
 }
 
+/* Revoke cached pressure even if polling will never produce another sample. */
+static void memlat_invalidate(struct devfreq *df)
+{
+	struct memlat_node *node = df->data;
+	struct memlat_hwmon *hw = node->hw;
+	unsigned int i;
+
+	mutex_lock(&df->lock);
+	for (i = 0; i < hw->num_cores; i++)
+		trace_memlat_dev_meas(dev_name(df->dev.parent),
+				      hw->core_stats[i].id, 0, 0, 0, 0, 0, 0,
+				      MEMLAT_RESET);
+	mutex_unlock(&df->lock);
+}
+
 static void stop_monitor(struct devfreq *df)
 {
 	struct memlat_node *node = df->data;
@@ -262,6 +280,7 @@ static void stop_monitor(struct devfreq *df)
 		devfreq_monitor_stop(df);
 
 	hw->stop_hwmon(hw);
+	memlat_invalidate(df);
 }
 
 static int gov_start(struct devfreq *df)
@@ -274,7 +293,7 @@ static int gov_start(struct devfreq *df)
 	node = find_memlat_node(df);
 	if (!node) {
 		dev_err(dev, "Unable to find HW monitor!\n");
-		return -ENODEV;
+		return -EPROBE_DEFER;
 	}
 	hw = node->hw;
 	if (hw->df)
@@ -341,6 +360,11 @@ static int gov_suspend(struct devfreq *df)
 
 	mutex_unlock(&df->lock);
 
+	if (!ret && hw->reset_hwmon)
+		hw->reset_hwmon(hw);
+	if (!ret)
+		memlat_invalidate(df);
+
 	if (ret && !hw->should_ignore_df_monitor)
 		devfreq_monitor_resume(df);
 
@@ -352,6 +376,9 @@ static int gov_resume(struct devfreq *df)
 	struct memlat_node *node = df->data;
 	struct memlat_hwmon *hw = node->hw;
 	int ret;
+
+	if (hw->reset_hwmon)
+		hw->reset_hwmon(hw);
 
 	mutex_lock(&df->lock);
 
@@ -414,10 +441,42 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	hw->get_cnt(hw);
 
 	for (i = 0; i < hw->num_cores; i++) {
+		bool stall_valid;
+		unsigned int valid;
+
 		ratio = hw->core_stats[i].inst_count;
 
 		if (hw->core_stats[i].mem_count)
 			ratio /= hw->core_stats[i].mem_count;
+
+		/* Idle intervals still release the devfreq vote below, but have
+		 * no active execution window on which to classify CPU pressure.
+		 */
+		valid = (hw->core_stats[i].sample_valid && hw->core_stats[i].freq ?
+			 MEMLAT_SAMPLE_VALID : 0) |
+			(hw->core_stats[i].stall_valid ? MEMLAT_STALL_VALID : 0) |
+			(hw->core_stats[i].wb_valid ? MEMLAT_WB_VALID : 0) |
+			(hw->stall_is_backend ? MEMLAT_STALL_BACKEND : 0);
+		/* Policy writes can re-evaluate the same snapshot. Never refresh
+		 * TITAN's timestamp or sample statistics on such a replay.
+		 */
+		if (hw->new_sample) {
+			struct dev_stats *s = &hw->core_stats[i];
+
+			if (s->stall_valid)
+				node->stall_valid++;
+			else
+				node->stall_invalid++;
+			if (s->wb_valid)
+				node->wb_valid++;
+			else
+				node->wb_invalid++;
+			trace_memlat_dev_meas(dev_name(df->dev.parent), s->id,
+					      s->inst_count, s->mem_count, s->freq,
+					      s->stall_pct, s->wb_pct,
+					      min_t(unsigned long, ratio, U32_MAX),
+					      valid);
+		}
 
 		if (!hw->core_stats[i].sample_valid)
 			continue;
@@ -432,16 +491,18 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 			peak_dev = i;
 		}
 
-		trace_memlat_dev_meas(dev_name(df->dev.parent),
-					hw->core_stats[i].id,
-					hw->core_stats[i].inst_count,
-					hw->core_stats[i].mem_count,
-					hw->core_stats[i].freq,
-					hw->core_stats[i].stall_pct,
-					hw->core_stats[i].wb_pct, ratio);
+		/*
+		 * Backend resource stalls are not memory stalls. Qualify this
+		 * proxy with measured cache misses, never low IPC alone.
+		 */
+		stall_valid = hw->core_stats[i].stall_valid &&
+			(!hw->stall_is_backend ||
+			 (hw->core_stats[i].mem_count &&
+			  hw->core_stats[i].inst_count &&
+			  ratio <= node->ratio_ceil));
 
-		if (((ratio <= node->ratio_ceil
-		      && (!hw->core_stats[i].stall_valid ||
+		if (((ratio <= node->ratio_ceil &&
+		      (!stall_valid ||
 			  hw->core_stats[i].stall_pct >= node->stall_floor)) ||
 		      (hw->core_stats[i].wb_valid &&
 		      hw->core_stats[i].wb_pct >= node->wb_pct_thres
@@ -454,7 +515,7 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 		if (node->boost_pct) {
 			unsigned int stall_boost = 0, wb_boost = 0;
 
-			if (hw->core_stats[i].stall_valid &&
+			if (stall_valid &&
 			    hw->core_stats[i].stall_pct > node->boost_stall_floor) {
 				stall_boost = mult_frac(node->boost_pct,
 						hw->core_stats[i].stall_pct -
@@ -483,7 +544,7 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 			unsigned int stall_extra = 0;
 			unsigned int wb_extra = 0;
 
-			if (hw->core_stats[i].stall_valid &&
+			if (stall_valid &&
 			    hw->core_stats[i].stall_pct >=
 			    node->pressure_stall_floor) {
 				pressure_seen = true;
@@ -590,7 +651,26 @@ gov_attr(boost_pct, 0U, 100U);
 gov_attr(boost_stall_floor, 0U, 100U);
 gov_attr(boost_wb_pct, 0U, 100U);
 
+static ssize_t pmu_stats_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct devfreq *df = to_devfreq(dev);
+	struct memlat_node *node;
+	ssize_t len;
+
+	mutex_lock(&df->lock);
+	node = df->data;
+	len = scnprintf(buf, PAGE_SIZE,
+			"stall_valid=%llu stall_invalid=%llu wb_valid=%llu wb_invalid=%llu group_pmu_failures=%llu\n",
+			node->stall_valid, node->stall_invalid,
+			node->wb_valid, node->wb_invalid, node->hw->pmu_failures);
+	mutex_unlock(&df->lock);
+	return len;
+}
+static DEVICE_ATTR_RO(pmu_stats);
+
 static struct attribute *memlat_dev_attr[] = {
+	&dev_attr_pmu_stats.attr,
 	&dev_attr_ratio_ceil.attr,
 	&dev_attr_stall_floor.attr,
 	&dev_attr_wb_pct_thres.attr,
@@ -680,6 +760,8 @@ static int devfreq_memlat_ev_handler(struct devfreq *df,
 		sample_ms = min(MAX_MS, sample_ms);
 		if (hw->request_update_ms)
 			hw->request_update_ms(hw, sample_ms);
+		if (!sample_ms)
+			memlat_invalidate(df);
 		if (!hw->should_ignore_df_monitor)
 			devfreq_interval_update(df, &sample_ms);
 		break;

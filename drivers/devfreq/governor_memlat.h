@@ -61,6 +61,7 @@ struct memlat_hwmon {
 	int (*start_hwmon)(struct memlat_hwmon *hw);
 	void (*stop_hwmon)(struct memlat_hwmon *hw);
 	unsigned long (*get_cnt)(struct memlat_hwmon *hw);
+	void (*reset_hwmon)(struct memlat_hwmon *hw);
 	struct device_node *(*get_child_of_node)(struct device *dev);
 	void (*request_update_ms)(struct memlat_hwmon *hw,
 				  unsigned int update_ms);
@@ -73,6 +74,10 @@ struct memlat_hwmon {
 	struct devfreq *df;
 	struct core_dev_map *freq_map;
 	bool should_ignore_df_monitor;
+	bool stall_is_backend;
+	bool use_stall;
+	bool new_sample;
+	u64 pmu_failures;
 };
 
 #ifdef CONFIG_DEVFREQ_GOV_MEMLAT

@@ -50,6 +50,8 @@
 #include <linux/sched/sysctl.h>
 
 #include <linux/device.h>
+#include <linux/memlat.h>
+#include <linux/seqlock.h>
 #include <linux/hrtimer.h>
 #include <linux/irq_work.h>
 #include <linux/kthread.h>
@@ -255,6 +257,11 @@ struct titan_policy {
 	 */
 	u64			timer_tel_ts;
 	enum titan_gpu_state	timer_gpu_state;
+	bool			telemetry_registered;
+	bool			in_r2;
+	u64			r2_entries;
+	u64			r2_exits;
+	const char		*r2_reason;
 
 	/* Read-only observability counters (§11.2). */
 	u64			stat_decisions;
@@ -304,9 +311,12 @@ struct titan_cpu {
 	u32			dev_stall_pct;
 	u32			dev_wb_pct;
 	u32			dev_ratio;
+	u32			dev_valid;
 };
 
 static DEFINE_PER_CPU(struct titan_cpu, titan_cpu);
+/* Other policies can keep both probes live across a policy restart. */
+static DEFINE_SEQLOCK(titan_sample_lock);
 static DEFINE_PER_CPU(struct titan_tunables *, cached_tunables);
 static struct titan_tunables *global_tunables;
 static DEFINE_MUTEX(global_tunables_lock);
@@ -328,7 +338,7 @@ static unsigned int titan_stale_ns;
  *   - memlat_cpu_sample -> per-CPU cache in struct titan_cpu.  Remote write
  *     via per_cpu(); payload is published before a release-stored timestamp
  *     so a reader that acquire-loads a fresh timestamp observes a consistent
- *     sample (message-passing pattern, no lock in the probe).
+ *     sample. The sequence lock also covers a concurrent replacement.
  *   - memlat_dev_meas   -> per-CPU cache in struct titan_cpu.  Despite the
  *     name, this tracepoint is emitted per monitored core
  *     (governor_memlat.c:435-441) with dev_id == Linux CPU number
@@ -502,12 +512,14 @@ static void titan_memlat_cpu_probe(void *data, unsigned int cpu,
 				   unsigned int valid)
 {
 	struct titan_cpu *tc;
+	unsigned long flags;
 
 	if (cpu >= nr_cpu_ids)
 		return;
 
 	tc = &per_cpu(titan_cpu, cpu);
 
+	write_seqlock_irqsave(&titan_sample_lock, flags);
 	tc->memlat_inst = inst;
 	tc->memlat_cycles = cycles;
 	tc->memlat_interval_us = interval_us;
@@ -516,15 +528,17 @@ static void titan_memlat_cpu_probe(void *data, unsigned int cpu,
 	 * (titan_ipc_hint()), so a fresh ts orders the payload above.
 	 */
 	smp_store_release(&tc->memlat_ts, ktime_get_ns());
+	write_sequnlock_irqrestore(&titan_sample_lock, flags);
 }
 
 static void titan_memlat_dev_probe(void *data, const char *name,
 				   unsigned int dev_id, unsigned long inst,
 				   unsigned long mem, unsigned long freq,
 				   unsigned int stall, unsigned int wb,
-				   unsigned int ratio)
+				   unsigned int ratio, unsigned int valid)
 {
 	struct titan_cpu *tc;
+	unsigned long flags;
 
 	/*
 	 * §5 F5.6: consume only the DDR class into the per-CPU stall/wb/ratio
@@ -543,6 +557,7 @@ static void titan_memlat_dev_probe(void *data, const char *name,
 
 	tc = &per_cpu(titan_cpu, dev_id);
 
+	write_seqlock_irqsave(&titan_sample_lock, flags);
 	/* stall/wb are advisory percentages; clamp defensively (§9). */
 	tc->dev_stall_pct = min_t(u32, stall, TITAN_PCT_MAX);
 	tc->dev_wb_pct = min_t(u32, wb, TITAN_PCT_MAX);
@@ -556,12 +571,12 @@ static void titan_memlat_dev_probe(void *data, const char *name,
 	 * classification at max pressure (ratio <= ceil reads as memory-
 	 * intensive).
 	 */
-	tc->dev_ratio = mem ? ratio : U32_MAX;
-	/* Release after the payload: readers acquire this timestamp first
-	 * (titan_next_freq(), safety timer), so a fresh ts orders the
-	 * stall/wb/ratio values above.
-	 */
-	smp_store_release(&tc->dev_meas_ts, ktime_get_ns());
+	tc->dev_ratio = inst && mem ? ratio : U32_MAX;
+	tc->dev_valid = valid;
+	/* Release the payload before readers acquire the timestamp. */
+	smp_store_release(&tc->dev_meas_ts, valid & MEMLAT_SAMPLE_VALID ?
+			  ktime_get_ns() : 0);
+	write_sequnlock_irqrestore(&titan_sample_lock, flags);
 }
 
 /*
@@ -731,6 +746,7 @@ out_unreg_meas:
 	unregister_trace_memlat_dev_meas(titan_memlat_dev_probe, NULL);
 out_unreg_cpu:
 	unregister_trace_memlat_cpu_sample(titan_memlat_cpu_probe, NULL);
+	tracepoint_synchronize_unregister();
 out:
 	mutex_unlock(&titan_telemetry_lock);
 	return ret;
@@ -1155,20 +1171,22 @@ static bool titan_ipc_hint(struct titan_cpu *tc, u64 now)
 /*
  * Interconnect Pressure Index (§6.2 step 2).
  *
- * Inputs: stall_pct/wb_pct/ratio aggregated over the policy's CPUs from
+ * Inputs: usable stall_pct/wb_pct/ratio aggregated over the policy's CPUs from
  * the cached memlat_dev_meas telemetry (max stall, max wb, min ratio),
  * plus the per-CPU IPC hint above.  Thresholds are tunables; defaults
- * fixed in Phase 4 by bounded reasoning (§13.2):
+ * fixed in Phase 4 by bounded reasoning (§13.2). Backend proxies are
+ * corroborated before aggregation; none of these is DDR bus occupancy.
  *
  *   ipi_stall_med (15%): stall_pct is the fraction of cycles spent
- *     stalled on memory (arm-memlat-mon.c:329-334: 100 * stall_delta /
- *     cycles_delta).  Above roughly an eighth of cycles stalled, the
+ *     stalled (100 * stall_delta / cycles_delta): native load-cache
+ *     stalls on Silver, a miss-corroborated backend proxy on Gold/Prime.
+ *     Above roughly an eighth of cycles stalled, the
  *     interconnect already materially shapes performance; below that,
  *     frequency remains the dominant lever.
  *   ipi_stall_high (30%): beyond roughly a third of cycles stalled,
  *     raising CPU frequency cannot relieve the bottleneck - regime R2.
- *   ipi_wb_high (50%): write-back pressure above half of the stall
- *     budget indicates dirty-data eviction traffic; combined with
+ *   ipi_wb_high (50%): writebacks above half of sampled cache accesses
+ *     indicate dirty-data eviction traffic; combined with
  *     moderate stall it corroborates interconnect-bound behavior.
  *   ipi_ratio_ceil (10): mirrors governor_memlat's default ratio_ceil
  *     (governor_memlat.c:794), the platform's own memory-intensity gate
@@ -1179,7 +1197,7 @@ static enum titan_ipi_level titan_classify_ipi(const struct titan_tunables *tun,
 					       u32 ratio, bool ipc_hint)
 {
 	if (stall_pct >= tun->ipi_stall_high ||
-	    (stall_pct >= tun->ipi_stall_med &&
+	    (wb_pct != U32_MAX && stall_pct >= tun->ipi_stall_med &&
 	     wb_pct >= tun->ipi_wb_high) ||
 	    (ipc_hint && stall_pct >= tun->ipi_stall_med &&
 	     ratio <= tun->ipi_ratio_ceil))
@@ -1189,6 +1207,55 @@ static enum titan_ipi_level titan_classify_ipi(const struct titan_tunables *tun,
 		return TITAN_IPI_MED;
 
 	return TITAN_IPI_LOW;
+}
+
+/*
+ * A backend stall is a resource stall, not necessarily a memory stall.
+ * The fallback needs same-core, valid cache-miss evidence at the existing
+ * ratio ceiling. Low IPC alone is never evidence of interconnect pressure.
+ */
+static bool titan_stall_usable(const struct titan_tunables *tun,
+			       u32 valid, u32 ratio)
+{
+	if (!(valid & MEMLAT_SAMPLE_VALID) || !(valid & MEMLAT_STALL_VALID))
+		return false;
+	return !(valid & MEMLAT_STALL_BACKEND) || ratio <= tun->ipi_ratio_ceil;
+}
+
+static enum titan_ipi_level
+titan_classify_pressure(const struct titan_tunables *tun, u32 stall, u32 wb,
+			u32 ratio, bool ipc_hint, bool have_stall)
+{
+	/* Even a zero user threshold cannot make an absent counter HIGH. */
+	if (!have_stall)
+		return ratio <= tun->ipi_ratio_ceil ?
+			TITAN_IPI_MED : TITAN_IPI_LOW;
+	return titan_classify_ipi(tun, stall, wb, ratio, ipc_hint);
+}
+
+static enum titan_regime titan_classify_regime(enum titan_ipi_level ipi,
+					       enum titan_gpu_state gpu)
+{
+	if (gpu != TITAN_GPU_IDLE)
+		return TITAN_REGIME_R3_GPU;
+	if (ipi == TITAN_IPI_HIGH)
+		return TITAN_REGIME_R2_INTERCONNECT;
+	return TITAN_REGIME_R1_COMPUTE;
+}
+
+static void titan_record_r2(struct titan_policy *tp, enum titan_regime regime,
+			    const char *reason)
+{
+	bool active = regime == TITAN_REGIME_R2_INTERCONNECT;
+
+	if (active != tp->in_r2) {
+		if (active)
+			tp->r2_entries++;
+		else
+			tp->r2_exits++;
+		tp->in_r2 = active;
+	}
+	tp->r2_reason = reason;
 }
 
 /*
@@ -1525,10 +1592,13 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 	const struct titan_tunables *tun = tp->tunables;
 	u64 now = ktime_get_ns();
 	unsigned long util = 0, max = 1;
-	u32 stall = 0, wb = 0, ratio = U32_MAX;
+	u32 stall = 0, wb = U32_MAX, ratio = U32_MAX;
 	bool latency_sensitive = false;
 	bool ipc_hint = false;
 	bool have_telemetry = false;
+	bool have_stall = false;
+	bool unqualified = false;
+	u64 stall_ts = 0;
 	u64 latest_dev_ts = 0;
 	enum titan_ipi_level ipi;
 	enum titan_gpu_state gpu;
@@ -1538,6 +1608,7 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct titan_cpu *tc = &per_cpu(titan_cpu, cpu);
+		unsigned int seq;
 		u64 dev_ts;
 		s64 delta_ns;
 
@@ -1564,14 +1635,37 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 			latency_sensitive = true;
 
 		/* Fresh interconnect telemetry for this policy's CPUs. */
+		if (!tp->telemetry_registered)
+			continue;
+		seq = read_seqbegin(&titan_sample_lock);
 		dev_ts = smp_load_acquire(&tc->dev_meas_ts);
 		if (dev_ts && now - dev_ts <= TITAN_TELEMETRY_STALE_NS) {
+			u32 valid = READ_ONCE(tc->dev_valid);
+			u32 dev_ratio = READ_ONCE(tc->dev_ratio);
+			u32 dev_stall = READ_ONCE(tc->dev_stall_pct);
+			u32 dev_wb = READ_ONCE(tc->dev_wb_pct);
+			bool hint = titan_ipc_hint(tc, now);
+
+			/* Skip a racing sample; never spin retrying in update_util. */
+			if (read_seqretry(&titan_sample_lock, seq) ||
+			    !(valid & MEMLAT_SAMPLE_VALID))
+				continue;
 			have_telemetry = true;
 			latest_dev_ts = max(latest_dev_ts, dev_ts);
-			stall = max(stall, tc->dev_stall_pct);
-			wb = max(wb, tc->dev_wb_pct);
-			ratio = min(ratio, tc->dev_ratio);
-			if (titan_ipc_hint(tc, now))
+			if (titan_stall_usable(tun, valid, dev_ratio)) {
+				have_stall = true;
+				if (dev_stall > stall ||
+				    (dev_stall == stall && dev_ts > stall_ts)) {
+					stall = dev_stall;
+					stall_ts = dev_ts;
+				}
+			} else if (valid & MEMLAT_STALL_VALID) {
+				unqualified = true;
+			}
+			if (valid & MEMLAT_WB_VALID)
+				wb = wb == U32_MAX ? dev_wb : max(wb, dev_wb);
+			ratio = min(ratio, dev_ratio);
+			if (hint)
 				ipc_hint = true;
 		}
 	}
@@ -1584,7 +1678,7 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 		ipc_hint = false;
 	}
 
-	ipi = titan_classify_ipi(tun, stall, wb, ratio, ipc_hint);
+	ipi = titan_classify_pressure(tun, stall, wb, ratio, ipc_hint, have_stall);
 
 	freq = titan_base_demand(policy, util, max);
 
@@ -1593,13 +1687,23 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 		tp->gpu_last_ts = max(titan_gpu.last_submit_ts,
 				      titan_gpu.last_retire_ts);
 
-	/* Dominant regime for observability (§11.2). */
+	/* Dominant regime for observability (§11.2), independent of DDR dwell. */
+	regime = titan_classify_regime(ipi, gpu);
 	if (gpu != TITAN_GPU_IDLE)
-		regime = TITAN_REGIME_R3_GPU;
-	else if (ipi == TITAN_IPI_HIGH)
-		regime = TITAN_REGIME_R2_INTERCONNECT;
+		titan_record_r2(tp, regime, "gpu_active");
+	else if (!have_telemetry)
+		titan_record_r2(tp, regime, "no_fresh_sample");
+	else if (!have_stall)
+		titan_record_r2(tp, regime, unqualified ?
+				"backend_uncorroborated" : "stall_unavailable");
+	else if (ipi != TITAN_IPI_HIGH)
+		titan_record_r2(tp, regime, "below_high");
+	else if (stall >= tun->ipi_stall_high)
+		titan_record_r2(tp, regime, "high_stall");
+	else if (wb != U32_MAX && wb >= tun->ipi_wb_high)
+		titan_record_r2(tp, regime, "stall_writeback");
 	else
-		regime = TITAN_REGIME_R1_COMPUTE;
+		titan_record_r2(tp, regime, "stall_ipc_ratio");
 
 	switch (ipi) {
 	case TITAN_IPI_LOW:
@@ -1648,16 +1752,16 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 
 	/*
 	 * Damping observation at the commit point (§6.3).  Only pushed with
-	 * fresh telemetry: a no-telemetry decision would record stall=0 and
+	 * fresh, usable stall telemetry: missing counters must not record 0 and
 	 * evict real history.  The entry is stamped with the telemetry age
-	 * it consumed (latest_dev_ts) so titan_damp_cap() can expire it on
+	 * it consumed (stall_ts) so titan_damp_cap() can expire it on
 	 * the same 300 ms boundary as live telemetry (§3 F3.1).  The cap
 	 * itself is only ever consulted in the IPI_HIGH branch, which
 	 * requires fresh stall data to reach - so a cap application always
 	 * coincides with current pressure.
 	 */
-	if (have_telemetry)
-		titan_damp_push(tp, freq, stall, latest_dev_ts);
+	if (have_stall)
+		titan_damp_push(tp, freq, stall, stall_ts);
 
 	tp->stat_decisions++;
 	switch (regime) {
@@ -1683,7 +1787,7 @@ static unsigned int titan_next_freq(struct titan_policy *tp, u64 time,
 		break;
 	}
 	if (have_telemetry)
-		tp->memlat_last_ts = now;
+		tp->memlat_last_ts = latest_dev_ts;
 
 	/*
 	 * Record the safety timer's watch points (§5): the freshest telemetry
@@ -2146,7 +2250,8 @@ static enum hrtimer_restart titan_safety_timer_fn(struct hrtimer *timer)
 
 		/* Acquire pairs with the dev_meas probe's release-store. */
 		dev_ts = smp_load_acquire(&tc->dev_meas_ts);
-		if (dev_ts && now - dev_ts <= TITAN_TELEMETRY_STALE_NS)
+		if (tp->telemetry_registered && dev_ts &&
+		    now - dev_ts <= TITAN_TELEMETRY_STALE_NS)
 			has_fresh_tel = true;
 	}
 
@@ -2345,7 +2450,8 @@ static ssize_t gpu_active_window_ns_store(struct gov_attr_set *attr_set,
  * correct for both topologies.  All counters are plain u64 fields updated
  * under update_lock (hook/timer) or in process context (init); reading
  * them unlocked here can only ever yield a momentarily stale value, which
- * is acceptable for observability.
+ * is acceptable for observability. Pin list membership with a trylock:
+ * the last put drains sysfs with global_tunables_lock already held.
  */
 
 #define TITAN_STAT_SHOW(name, field)						\
@@ -2354,8 +2460,11 @@ static ssize_t name##_show(struct gov_attr_set *attr_set, char *buf)		\
 	struct titan_policy *tp;						\
 	u64 total = 0;								\
 										\
+	if (!mutex_trylock(&global_tunables_lock))				\
+		return -EAGAIN;							\
 	list_for_each_entry(tp, &attr_set->policy_list, tunables_hook)		\
-		total += tp->field;							\
+		total += READ_ONCE(tp->field);					\
+	mutex_unlock(&global_tunables_lock);					\
 										\
 	return scnprintf(buf, PAGE_SIZE, "%llu\n", total);			\
 }
@@ -2381,14 +2490,40 @@ static ssize_t name##_show(struct gov_attr_set *attr_set, char *buf)		\
 	struct titan_policy *tp;						\
 	u64 newest = 0;							\
 										\
+	if (!mutex_trylock(&global_tunables_lock))				\
+		return -EAGAIN;							\
 	list_for_each_entry(tp, &attr_set->policy_list, tunables_hook)		\
-		newest = max(newest, tp->field);				\
+		newest = max(newest, READ_ONCE(tp->field));			\
+	mutex_unlock(&global_tunables_lock);					\
 										\
 	return scnprintf(buf, PAGE_SIZE, "%llu\n", newest);			\
 }
 
 TITAN_STAT_TS_SHOW(memlat_last_ts, memlat_last_ts)
 TITAN_STAT_TS_SHOW(gpu_last_ts, gpu_last_ts)
+
+static ssize_t r2_status_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct titan_policy *tp;
+	ssize_t len = 0;
+
+	if (!mutex_trylock(&global_tunables_lock))
+		return -EAGAIN;
+	list_for_each_entry(tp, &attr_set->policy_list, tunables_hook) {
+		u64 ts = READ_ONCE(tp->timer_tel_ts);
+		u64 age = ktime_get_ns() - ts;
+
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "cpu=%u entries=%llu exits=%llu reason=%s fresh=%u age_ms=%lld\n",
+				 tp->policy->cpu, READ_ONCE(tp->r2_entries),
+				 READ_ONCE(tp->r2_exits),
+				 READ_ONCE(tp->r2_reason) ?: "waiting",
+				 ts && age <= TITAN_TELEMETRY_STALE_NS,
+				 ts ? (s64)div_u64(age, NSEC_PER_MSEC) : -1LL);
+	}
+	mutex_unlock(&global_tunables_lock);
+	return len;
+}
 
 static ssize_t gpu_bound_show(struct gov_attr_set *attr_set, char *buf)
 {
@@ -2475,6 +2610,7 @@ static struct governor_attr stat_damp_caps = __ATTR_RO(stat_damp_caps);
 static struct governor_attr stat_stale_events = __ATTR_RO(stat_stale_events);
 static struct governor_attr stat_gpu_modifier = __ATTR_RO(stat_gpu_modifier);
 static struct governor_attr memlat_last_ts = __ATTR_RO(memlat_last_ts);
+static struct governor_attr r2_status = __ATTR_RO(r2_status);
 static struct governor_attr gpu_last_ts = __ATTR_RO(gpu_last_ts);
 static struct governor_attr gpu_bound = __ATTR_RO(gpu_bound);
 static struct governor_attr ddr_capacity = __ATTR_RO(ddr_capacity);
@@ -2523,6 +2659,7 @@ static struct attribute *titan_attributes[] = {
 	&stat_stale_events.attr,
 	&stat_gpu_modifier.attr,
 	&memlat_last_ts.attr,
+	&r2_status.attr,
 	&gpu_last_ts.attr,
 	&gpu_bound.attr,
 	&ddr_capacity.attr,
@@ -2875,6 +3012,7 @@ static void titan_exit(struct cpufreq_policy *policy)
 static int titan_start(struct cpufreq_policy *policy)
 {
 	struct titan_policy *tp = policy->governor_data;
+	unsigned long flags;
 	unsigned int cpu;
 
 	if (!policy->cpuinfo.max_freq)
@@ -2900,13 +3038,17 @@ static int titan_start(struct cpufreq_policy *policy)
 	tp->damp_count			= 0;
 	tp->timer_tel_ts		= 0;
 	tp->timer_gpu_state		= TITAN_GPU_IDLE;
+	tp->memlat_last_ts		= 0;
+	tp->r2_reason			= "waiting";
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct titan_cpu *tc = &per_cpu(titan_cpu, cpu);
 
+		write_seqlock_irqsave(&titan_sample_lock, flags);
 		memset(tc, 0, sizeof(*tc));
 		tc->cpu			= cpu;
 		tc->titan_policy		= tp;
+		write_sequnlock_irqrestore(&titan_sample_lock, flags);
 	}
 
 	/*
@@ -2917,7 +3059,8 @@ static int titan_start(struct cpufreq_policy *policy)
 	 * succeeds even when the memlat driver is absent - the probes simply
 	 * never fire and the staleness logic keeps decisions telemetry-free.
 	 */
-	if (titan_telemetry_get())
+	tp->telemetry_registered = !titan_telemetry_get();
+	if (!tp->telemetry_registered)
 		pr_info("memlat telemetry unavailable, util-driven mode\n");
 
 	titan_gpu_get();
@@ -2979,7 +3122,12 @@ static void titan_stop(struct cpufreq_policy *policy)
 	 * already-decided target, so draining the slow path below is
 	 * order-independent with respect to the teardowns above.
 	 */
-	titan_telemetry_put();
+	titan_record_r2(tp, TITAN_REGIME_R1_COMPUTE, "stopped");
+	tp->timer_tel_ts = 0;
+	if (tp->telemetry_registered) {
+		titan_telemetry_put();
+		tp->telemetry_registered = false;
+	}
 	titan_gpu_put();
 
 	if (!policy->fast_switch_enabled) {
