@@ -100,8 +100,7 @@
  * never flap the published state.
  *
  * TITAN_BW_SAT_DWELL: consecutive at/above-capacity events required
- * before the first assert (~300 ms at the verified ~100 ms monitor
- * cadence).  The dwell counts EVENTS, not wall-clock time: the
+ * before the first assert. The dwell counts EVENTS, not wall-clock time: the
  * decision path polls faster than the tracepoint cadence and would
  * complete dwell windows incorrectly (F1.2).
  */
@@ -416,6 +415,46 @@ static char titan_bw_resolve_name[TITAN_BW_RESOLVE_NAME_LEN];
 static struct work_struct titan_bw_resolve_work;
 static bool titan_bw_resolve_queued __read_mostly;
 
+/* All callers hold titan_bw_lock. A fresh zero is a real release vote. */
+static bool titan_bw_fresh_vote(u64 now, u64 *vote)
+{
+	unsigned int i;
+	bool fresh = false;
+
+	*vote = 0;
+	for (i = 0; i < TITAN_DDR_VOTE_SLOTS; i++) {
+		if (!titan_bw_slots[i].ts ||
+		    now - titan_bw_slots[i].ts > TITAN_TELEMETRY_STALE_NS)
+			continue;
+		fresh = true;
+		*vote = max(*vote, titan_bw_slots[i].vote);
+	}
+	return fresh;
+}
+
+static u64 titan_bw_release_floor(void)
+{
+	u64 capacity = titan_bw_sat.capacity;
+
+	return capacity - mult_frac(capacity, TITAN_BW_SAT_HYST_PCT, 100);
+}
+
+/* Expire the old episode before replacing a slot. Otherwise the first
+ * vote after silence can inherit a stale assertion or partial dwell.
+ */
+static void titan_bw_expire(u64 now)
+{
+	u64 vote;
+
+	titan_bw_fresh_vote(now, &vote);
+	if (vote < titan_bw_sat.capacity)
+		titan_bw_sat.dwell = 0;
+	if (titan_bw_sat.asserted && vote < titan_bw_release_floor()) {
+		titan_bw_sat.asserted = false;
+		titan_bw_sat.transitions++;
+	}
+}
+
 /*
  * DDR saturation state machine (§1 fix design §2).  Called from the
  * dev_update probe under titan_bw_lock, on event cadence - never from
@@ -435,25 +474,13 @@ static bool titan_bw_resolve_queued __read_mostly;
  */
 static void titan_bw_sat_state_machine(u64 now)
 {
-	u64 capacity, band, vote = 0;
-	unsigned int i;
+	u64 capacity, vote;
 
 	capacity = titan_bw_sat.capacity;
 	if (!capacity)
 		return;		/* unresolved: never claim (§9) */
 
-	band = mult_frac(capacity, TITAN_BW_SAT_HYST_PCT, 100);
-
-	/* Effective vote: max over fresh slots (§5 design).  The event
-	 * that triggered this call just refreshed one slot.
-	 */
-	for (i = 0; i < TITAN_DDR_VOTE_SLOTS; i++) {
-		if (!titan_bw_slots[i].ts ||
-		    now - titan_bw_slots[i].ts > TITAN_TELEMETRY_STALE_NS)
-			continue;
-		if (titan_bw_slots[i].vote > vote)
-			vote = titan_bw_slots[i].vote;
-	}
+	titan_bw_fresh_vote(now, &vote);
 
 	if (vote >= capacity) {
 		if (titan_bw_sat.dwell < TITAN_BW_SAT_DWELL)
@@ -463,7 +490,7 @@ static void titan_bw_sat_state_machine(u64 now)
 			titan_bw_sat.asserted = true;
 			titan_bw_sat.transitions++;
 		}
-	} else if (vote < capacity - band) {
+	} else if (vote < titan_bw_release_floor()) {
 		titan_bw_sat.dwell = 0;
 		if (titan_bw_sat.asserted) {
 			titan_bw_sat.asserted = false;
@@ -577,6 +604,14 @@ static void titan_memlat_dev_probe(void *data, const char *name,
 	smp_store_release(&tc->dev_meas_ts, valid & MEMLAT_SAMPLE_VALID ?
 			  ktime_get_ns() : 0);
 	write_sequnlock_irqrestore(&titan_sample_lock, flags);
+	if (valid & MEMLAT_RESET) {
+		unsigned int slot = titan_ddr_vote_slot(name);
+
+		raw_spin_lock_irqsave(&titan_bw_lock, flags);
+		titan_bw_slots[slot].ts = 0;
+		titan_bw_expire(ktime_get_ns());
+		raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
+	}
 }
 
 /*
@@ -657,10 +692,11 @@ static void titan_memlat_dev_update_probe(void *data, const char *name,
 		return;
 
 	slot = titan_ddr_vote_slot(name);
-	now = ktime_get_ns();
 	queue_resolve = false;
 
 	raw_spin_lock_irqsave(&titan_bw_lock, flags);
+	now = ktime_get_ns();
+	titan_bw_expire(now);
 	titan_bw_slots[slot].vote = vote;
 	titan_bw_slots[slot].ts = now;
 
@@ -1281,38 +1317,18 @@ static void titan_record_r2(struct titan_policy *tp, enum titan_regime regime,
  * structurally capped below the OPP ceiling (findings-01 structural
  * gap note), so under-assertion is the expected steady state and the
  * util-driven R2 path remains fully functional with zero saturation
- * events.  A DTS-pinned devbw target (governor="performance") reports
- * a constant maximal vote; that is a legitimately saturated domain and
- * TITAN's R2 handling applies by design (audit 02 open question).
+ * events. A performance-governed target emits no memlat vote events.
  */
 static bool titan_bw_domain_saturated(u64 now)
 {
 	unsigned long flags;
 	bool saturated;
+	u64 vote;
 
 	raw_spin_lock_irqsave(&titan_bw_lock, flags);
-	saturated = titan_bw_sat.asserted && titan_bw_sat.capacity;
-	if (saturated) {
-		/*
-		 * Freshness re-check at decision time (§5): if every slot
-		 * has gone stale since the last event, the published state
-		 * describes a past observation - report not saturated.
-		 * The state machine deasserts on the next event; this
-		 * guard covers the silent-telemetry window.
-		 */
-		unsigned int i;
-		bool fresh = false;
-
-		for (i = 0; i < TITAN_DDR_VOTE_SLOTS; i++) {
-			if (titan_bw_slots[i].ts &&
-			    now - titan_bw_slots[i].ts <=
-				TITAN_TELEMETRY_STALE_NS) {
-				fresh = true;
-				break;
-			}
-		}
-		saturated = fresh;
-	}
+	/* A fresh low voter cannot keep another voter's stale HIGH alive. */
+	saturated = titan_bw_sat.asserted && titan_bw_sat.capacity &&
+		titan_bw_fresh_vote(now, &vote) && vote >= titan_bw_release_floor();
 	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
 
 	return saturated;
@@ -2556,14 +2572,34 @@ static ssize_t ddr_capacity_show(struct gov_attr_set *attr_set, char *buf)
 
 static ssize_t ddr_sat_active_show(struct gov_attr_set *attr_set, char *buf)
 {
-	bool asserted;
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 titan_bw_domain_saturated(ktime_get_ns()));
+}
+
+static const char *titan_bw_reason(u64 now)
+{
+	u64 vote;
+
+	if (!titan_bw_sat.capacity)
+		return "unresolved";
+	if (!titan_bw_fresh_vote(now, &vote))
+		return "no_fresh_vote";
+	if (vote < titan_bw_release_floor())
+		return "below_band";
+	if (vote < titan_bw_sat.capacity)
+		return titan_bw_sat.asserted ? "band_hold" : "below_ceiling";
+	return titan_bw_sat.asserted ? "at_ceiling" : "dwell";
+}
+
+static ssize_t ddr_sat_reason_show(struct gov_attr_set *attr_set, char *buf)
+{
+	const char *reason;
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&titan_bw_lock, flags);
-	asserted = titan_bw_sat.asserted;
+	reason = titan_bw_reason(ktime_get_ns());
 	raw_spin_unlock_irqrestore(&titan_bw_lock, flags);
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n", asserted);
+	return scnprintf(buf, PAGE_SIZE, "%s\n", reason);
 }
 
 static ssize_t ddr_sat_transitions_show(struct gov_attr_set *attr_set,
@@ -2615,6 +2651,7 @@ static struct governor_attr gpu_last_ts = __ATTR_RO(gpu_last_ts);
 static struct governor_attr gpu_bound = __ATTR_RO(gpu_bound);
 static struct governor_attr ddr_capacity = __ATTR_RO(ddr_capacity);
 static struct governor_attr ddr_sat_active = __ATTR_RO(ddr_sat_active);
+static struct governor_attr ddr_sat_reason = __ATTR_RO(ddr_sat_reason);
 static struct governor_attr ddr_sat_transitions =
 	__ATTR_RO(ddr_sat_transitions);
 
@@ -2664,6 +2701,7 @@ static struct attribute *titan_attributes[] = {
 	&gpu_bound.attr,
 	&ddr_capacity.attr,
 	&ddr_sat_active.attr,
+	&ddr_sat_reason.attr,
 	&ddr_sat_transitions.attr,
 	NULL
 };

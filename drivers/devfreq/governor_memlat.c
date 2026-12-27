@@ -627,7 +627,9 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 			max_freq = min(max_freq, df->max_freq);
 	}
 
-	if (max_freq || !node->already_zero) {
+	/* Identical replays from devfreq policy writes are not dwell events. */
+	if ((max_freq || !node->already_zero) &&
+	    (hw->new_sample || max_freq != node->prev_req_freq)) {
 		trace_memlat_dev_update(dev_name(df->dev.parent),
 					hw->core_stats[lat_dev].id,
 					hw->core_stats[lat_dev].inst_count,
